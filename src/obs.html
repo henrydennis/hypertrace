@@ -109,28 +109,62 @@ function drawBinFrame(buf) {
       flushLayer(renderMode, curFill, cr, cg, cb, hasPath);
       ctx.beginPath();
       hasPath = false;
-      cr = u8[i]; cg = u8[i + 1]; cb = u8[i + 2];
-      const r1 = u8[i + 3], g1 = u8[i + 4], b1 = u8[i + 5];
-      const x1 = dv.getFloat32(i + 6, true), y1 = dv.getFloat32(i + 10, true);
-      const x2 = dv.getFloat32(i + 14, true), y2 = dv.getFloat32(i + 18, true);
+      const ns = u8[i];
+      const x1 = dv.getFloat32(i + 1, true), y1 = dv.getFloat32(i + 5, true);
+      const x2 = dv.getFloat32(i + 9, true), y2 = dv.getFloat32(i + 13, true);
+      i += 17;
       const grad = ctx.createLinearGradient(x1, y1, x2, y2);
-      grad.addColorStop(0, `rgb(${cr},${cg},${cb})`);
-      grad.addColorStop(1, `rgb(${r1},${g1},${b1})`);
+      for (let s = 0; s < ns; s++) {
+        const off = u8[i] / 100;
+        const sr = u8[i + 1], sg = u8[i + 2], sb = u8[i + 3];
+        if (s === 0) { cr = sr; cg = sg; cb = sb; }
+        grad.addColorStop(off, `rgb(${sr},${sg},${sb})`);
+        i += 4;
+      }
       curFill = grad;
-      i += 22;
     } else if (op === 0x12) {
+      const ns = u8[i];
+      const x1 = dv.getFloat32(i + 1, true), y1 = dv.getFloat32(i + 5, true);
+      const x2 = dv.getFloat32(i + 9, true), y2 = dv.getFloat32(i + 13, true);
+      i += 17;
+      const bgGrad = ctx.createLinearGradient(x1, y1, x2, y2);
+      for (let s = 0; s < ns; s++) {
+        bgGrad.addColorStop(u8[i] / 100, `rgb(${u8[i + 1]},${u8[i + 2]},${u8[i + 3]})`);
+        i += 4;
+      }
       if (!transparentBg && renderMode !== 2) {
-        const r0 = u8[i], g0 = u8[i + 1], b0 = u8[i + 2];
-        const r1 = u8[i + 3], g1 = u8[i + 4], b1 = u8[i + 5];
-        const x1 = dv.getFloat32(i + 6, true), y1 = dv.getFloat32(i + 10, true);
-        const x2 = dv.getFloat32(i + 14, true), y2 = dv.getFloat32(i + 18, true);
-        const bgGrad = ctx.createLinearGradient(x1, y1, x2, y2);
-        bgGrad.addColorStop(0, `rgb(${r0},${g0},${b0})`);
-        bgGrad.addColorStop(1, `rgb(${r1},${g1},${b1})`);
         ctx.fillStyle = bgGrad;
         ctx.fillRect(0, 0, w, h);
       }
-      i += 22;
+    } else if (op === 0x13) {
+      flushLayer(renderMode, curFill, cr, cg, cb, hasPath);
+      ctx.beginPath();
+      hasPath = false;
+      const ns = u8[i];
+      const cx = dv.getFloat32(i + 1, true), cy = dv.getFloat32(i + 5, true), rad = dv.getFloat32(i + 9, true);
+      i += 13;
+      const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(1, rad));
+      for (let s = 0; s < ns; s++) {
+        const off = u8[i] / 100;
+        const sr = u8[i + 1], sg = u8[i + 2], sb = u8[i + 3];
+        if (s === 0) { cr = sr; cg = sg; cb = sb; }
+        grad.addColorStop(off, `rgb(${sr},${sg},${sb})`);
+        i += 4;
+      }
+      curFill = grad;
+    } else if (op === 0x14) {
+      const ns = u8[i];
+      const cx = dv.getFloat32(i + 1, true), cy = dv.getFloat32(i + 5, true), rad = dv.getFloat32(i + 9, true);
+      i += 13;
+      const bgGrad = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(1, rad));
+      for (let s = 0; s < ns; s++) {
+        bgGrad.addColorStop(u8[i] / 100, `rgb(${u8[i + 1]},${u8[i + 2]},${u8[i + 3]})`);
+        i += 4;
+      }
+      if (!transparentBg && renderMode !== 2) {
+        ctx.fillStyle = bgGrad;
+        ctx.fillRect(0, 0, w, h);
+      }
     } else {
       break;
     }

@@ -386,35 +386,67 @@ pub fn assemble_svg(
     push_u32(out, h as u32);
     out.extend_from_slice(b"\">");
 
-    // Emit <defs> ONLY if at least one visible layer uses a linear gradient (zero overhead when solid!)
+    // Emit <defs> ONLY if at least one visible layer uses a linear or radial gradient!
     if render_mode != RenderMode::Wireframe {
         let mut has_defs = false;
         for (c_idx, fill) in fills.iter().enumerate() {
-            if let LayerFill::Linear(g) = fill {
-                let is_bg = c_idx == dominant_color;
-                let has_path = !color_paths[c_idx].is_empty();
-                if !is_bg && !has_path {
-                    continue;
+            let is_bg = c_idx == dominant_color;
+            let has_path = !color_paths[c_idx].is_empty();
+            if !is_bg && !has_path {
+                continue;
+            }
+            match fill {
+                LayerFill::Linear(g) => {
+                    if !has_defs {
+                        out.extend_from_slice(b"<defs>");
+                        has_defs = true;
+                    }
+                    out.extend_from_slice(b"<linearGradient id=\"g");
+                    push_u32(out, c_idx as u32);
+                    out.extend_from_slice(b"\" gradientUnits=\"userSpaceOnUse\" x1=\"");
+                    push_i32_coord(out, g.x1);
+                    out.extend_from_slice(b"\" y1=\"");
+                    push_i32_coord(out, g.y1);
+                    out.extend_from_slice(b"\" x2=\"");
+                    push_i32_coord(out, g.x2);
+                    out.extend_from_slice(b"\" y2=\"");
+                    push_i32_coord(out, g.y2);
+                    out.extend_from_slice(b"\">");
+                    let ns = (g.num_stops as usize).min(g.stops.len());
+                    for s in &g.stops[..ns] {
+                        out.extend_from_slice(b"<stop offset=\"");
+                        push_u32(out, s.offset_pct as u32);
+                        out.extend_from_slice(b"%\" stop-color=\"");
+                        push_hex_rgb(out, s.rgb);
+                        out.extend_from_slice(b"\"/>");
+                    }
+                    out.extend_from_slice(b"</linearGradient>");
                 }
-                if !has_defs {
-                    out.extend_from_slice(b"<defs>");
-                    has_defs = true;
+                LayerFill::Radial(g) => {
+                    if !has_defs {
+                        out.extend_from_slice(b"<defs>");
+                        has_defs = true;
+                    }
+                    out.extend_from_slice(b"<radialGradient id=\"g");
+                    push_u32(out, c_idx as u32);
+                    out.extend_from_slice(b"\" gradientUnits=\"userSpaceOnUse\" cx=\"");
+                    push_i32_coord(out, g.cx);
+                    out.extend_from_slice(b"\" cy=\"");
+                    push_i32_coord(out, g.cy);
+                    out.extend_from_slice(b"\" r=\"");
+                    push_i32_coord(out, g.r);
+                    out.extend_from_slice(b"\">");
+                    let ns = (g.num_stops as usize).min(g.stops.len());
+                    for s in &g.stops[..ns] {
+                        out.extend_from_slice(b"<stop offset=\"");
+                        push_u32(out, s.offset_pct as u32);
+                        out.extend_from_slice(b"%\" stop-color=\"");
+                        push_hex_rgb(out, s.rgb);
+                        out.extend_from_slice(b"\"/>");
+                    }
+                    out.extend_from_slice(b"</radialGradient>");
                 }
-                out.extend_from_slice(b"<linearGradient id=\"g");
-                push_u32(out, c_idx as u32);
-                out.extend_from_slice(b"\" gradientUnits=\"userSpaceOnUse\" x1=\"");
-                push_i32_coord(out, g.x1);
-                out.extend_from_slice(b"\" y1=\"");
-                push_i32_coord(out, g.y1);
-                out.extend_from_slice(b"\" x2=\"");
-                push_i32_coord(out, g.x2);
-                out.extend_from_slice(b"\" y2=\"");
-                push_i32_coord(out, g.y2);
-                out.extend_from_slice(b"\"><stop offset=\"0%\" stop-color=\"");
-                push_hex_rgb(out, g.c0);
-                out.extend_from_slice(b"\"/><stop offset=\"100%\" stop-color=\"");
-                push_hex_rgb(out, g.c1);
-                out.extend_from_slice(b"\"/></linearGradient>");
+                LayerFill::Solid(_) => {}
             }
         }
         if has_defs {
@@ -422,14 +454,14 @@ pub fn assemble_svg(
         }
     }
 
-    // Full-bleed background rect (supports solid OR smooth linear gradient!)
+    // Full-bleed background rect (supports solid, linear, or radial gradient!)
     if render_mode == RenderMode::Wireframe {
         out.extend_from_slice(b"<rect width=\"100%\" height=\"100%\" fill=\"#07090f\"/>");
     } else if dominant_color < fills.len() {
         out.extend_from_slice(b"<rect width=\"100%\" height=\"100%\" fill=\"");
         match fills[dominant_color] {
             LayerFill::Solid(rgb) => push_hex_rgb(out, rgb),
-            LayerFill::Linear(_) => push_grad_ref(out, dominant_color),
+            LayerFill::Linear(_) | LayerFill::Radial(_) => push_grad_ref(out, dominant_color),
         }
         out.extend_from_slice(b"\"/>");
     }
@@ -453,7 +485,7 @@ pub fn assemble_svg(
                         out.extend_from_slice(b"\" stroke=\"");
                         push_hex_rgb(out, rgb);
                     }
-                    LayerFill::Linear(_) => {
+                    LayerFill::Linear(_) | LayerFill::Radial(_) => {
                         push_grad_ref(out, c_idx);
                         out.extend_from_slice(b"\" stroke=\"");
                         push_grad_ref(out, c_idx);
@@ -469,7 +501,7 @@ pub fn assemble_svg(
                 out.extend_from_slice(b"<path fill=\"");
                 match fill {
                     LayerFill::Solid(rgb) => push_hex_rgb(out, rgb),
-                    LayerFill::Linear(_) => push_grad_ref(out, c_idx),
+                    LayerFill::Linear(_) | LayerFill::Radial(_) => push_grad_ref(out, c_idx),
                 }
                 out.extend_from_slice(b"\" fill-rule=\"evenodd\" d=\"");
             }
@@ -491,7 +523,7 @@ pub fn assemble_svg(
                 out.extend_from_slice(b"<path fill=\"");
                 match fill {
                     LayerFill::Solid(rgb) => push_hex_rgb(out, rgb),
-                    LayerFill::Linear(_) => push_grad_ref(out, c_idx),
+                    LayerFill::Linear(_) | LayerFill::Radial(_) => push_grad_ref(out, c_idx),
                 }
                 out.extend_from_slice(
                     b"\" stroke=\"#11131a\" stroke-width=\"1.15\" stroke-linejoin=\"round\" fill-rule=\"evenodd\" d=\"",

@@ -320,6 +320,24 @@ static inline float ht_read_f32(const uint8_t *p) {
     return v;
 }
 
+static inline void ht_draw_grad(
+    CGContextRef ctx,
+    CGGradientRef grad,
+    int grad_type,
+    float gx1,
+    float gy1,
+    float gx2,
+    float gy2,
+    CGGradientDrawingOptions opts
+) {
+    if (grad_type == 2) {
+        CGPoint c = CGPointMake((CGFloat)gx1, (CGFloat)gy1);
+        CGContextDrawRadialGradient(ctx, grad, c, 0.0, c, (CGFloat)gx2, opts);
+    } else {
+        CGContextDrawLinearGradient(ctx, grad, CGPointMake((CGFloat)gx1, (CGFloat)gy1), CGPointMake((CGFloat)gx2, (CGFloat)gy2), opts);
+    }
+}
+
 static inline void ht_flush_layer(
     CGContextRef ctx,
     CGColorSpaceRef cs,
@@ -329,9 +347,9 @@ static inline void ht_flush_layer(
     uint8_t r,
     uint8_t g,
     uint8_t b,
-    uint8_t r1,
-    uint8_t g1,
-    uint8_t b1,
+    int num_stops,
+    const CGFloat *grad_comps,
+    const CGFloat *grad_locs,
     float gx1,
     float gy1,
     float gx2,
@@ -354,27 +372,20 @@ static inline void ht_flush_layer(
         return;
     }
 
-    if (is_grad) {
-        CGFloat comps[8] = {
-            rf, gf, bf, 1.0,
-            (CGFloat)r1 / 255.0, (CGFloat)g1 / 255.0, (CGFloat)b1 / 255.0, 1.0
-        };
-        CGFloat locs[2] = { 0.0, 1.0 };
-        CGGradientRef grad = CGGradientCreateWithColorComponents(cs, comps, locs, 2);
-        CGPoint p0 = CGPointMake((CGFloat)gx1, (CGFloat)gy1);
-        CGPoint p1 = CGPointMake((CGFloat)gx2, (CGFloat)gy2);
+    if (is_grad && num_stops >= 2) {
+        CGGradientRef grad = CGGradientCreateWithColorComponents(cs, grad_comps, grad_locs, (size_t)num_stops);
         CGGradientDrawingOptions opts = kCGGradientDrawsBeforeStartLocation | kCGGradientDrawsAfterEndLocation;
 
         if (render_mode == 1) {
             CGContextSaveGState(ctx);
             CGContextEOClip(ctx);
-            CGContextDrawLinearGradient(ctx, grad, p0, p1, opts);
+            ht_draw_grad(ctx, grad, is_grad, gx1, gy1, gx2, gy2, opts);
             CGContextRestoreGState(ctx);
         } else if (render_mode == 3) {
             CGPathRef path = CGContextCopyPath(ctx);
             CGContextSaveGState(ctx);
             CGContextEOClip(ctx);
-            CGContextDrawLinearGradient(ctx, grad, p0, p1, opts);
+            ht_draw_grad(ctx, grad, is_grad, gx1, gy1, gx2, gy2, opts);
             CGContextRestoreGState(ctx);
             if (path) {
                 CGContextBeginPath(ctx);
@@ -385,21 +396,21 @@ static inline void ht_flush_layer(
                 CGPathRelease(path);
             }
         } else {
-            // FillSeamFree with matching gradient bevel seam-seal + even-odd gradient fill
+            // FillSeamFree with matching multi-stop gradient bevel seam-seal + even-odd gradient fill
             CGPathRef path = CGContextCopyPath(ctx);
             CGContextSaveGState(ctx);
             CGContextSetLineJoin(ctx, kCGLineJoinBevel);
             CGContextSetLineWidth(ctx, (CGFloat)(seam_stroke_w > 0.1f ? seam_stroke_w : 1.1f));
             CGContextReplacePathWithStrokedPath(ctx);
             CGContextClip(ctx);
-            CGContextDrawLinearGradient(ctx, grad, p0, p1, opts);
+            ht_draw_grad(ctx, grad, is_grad, gx1, gy1, gx2, gy2, opts);
             CGContextRestoreGState(ctx);
             if (path) {
                 CGContextSaveGState(ctx);
                 CGContextBeginPath(ctx);
                 CGContextAddPath(ctx, path);
                 CGContextEOClip(ctx);
-                CGContextDrawLinearGradient(ctx, grad, p0, p1, opts);
+                ht_draw_grad(ctx, grad, is_grad, gx1, gy1, gx2, gy2, opts);
                 CGContextRestoreGState(ctx);
                 CGPathRelease(path);
             }
@@ -489,7 +500,9 @@ int32_t ht_rasterize_vector_bgra(
     CGContextScaleCTM(ctx, (CGFloat)out_w / (CGFloat)trace_w, -((CGFloat)out_h / (CGFloat)trace_h));
 
     uint8_t cur_r = 0, cur_g = 0, cur_b = 0;
-    uint8_t cur_r1 = 0, cur_g1 = 0, cur_b1 = 0;
+    CGFloat grad_comps[32];
+    CGFloat grad_locs[8];
+    int cur_stops = 0;
     float gx1 = 0.0f, gy1 = 0.0f, gx2 = 0.0f, gy2 = 0.0f;
     int is_grad = 0;
     int has_path = 0;
@@ -501,7 +514,7 @@ int32_t ht_rasterize_vector_bgra(
             case 0x10: { // BeginLayer(r, g, b)
                 if (i + 3 > cmd_len) { i = cmd_len; break; }
                 ht_flush_layer(ctx, s_rgb_cs, render_mode, seam_stroke_w, is_grad,
-                               cur_r, cur_g, cur_b, cur_r1, cur_g1, cur_b1, gx1, gy1, gx2, gy2, has_path);
+                               cur_r, cur_g, cur_b, cur_stops, grad_comps, grad_locs, gx1, gy1, gx2, gy2, has_path);
                 has_path = 0;
                 is_grad = 0;
                 cur_r = cmd_stream[i];
@@ -510,47 +523,112 @@ int32_t ht_rasterize_vector_bgra(
                 i += 3;
                 break;
             }
-            case 0x11: { // BeginGradientLayer(r0,g0,b0, r1,g1,b1, x1,y1,x2,y2)
-                if (i + 22 > cmd_len) { i = cmd_len; break; }
+            case 0x11: { // BeginGradientLayer(num_stops, x1,y1,x2,y2, stops...)
+                if (i + 17 > cmd_len) { i = cmd_len; break; }
+                int ns = (int)cmd_stream[i];
+                if (ns < 2 || ns > 8 || i + 17 + (size_t)ns * 4 > cmd_len) { i = cmd_len; break; }
                 ht_flush_layer(ctx, s_rgb_cs, render_mode, seam_stroke_w, is_grad,
-                               cur_r, cur_g, cur_b, cur_r1, cur_g1, cur_b1, gx1, gy1, gx2, gy2, has_path);
+                               cur_r, cur_g, cur_b, cur_stops, grad_comps, grad_locs, gx1, gy1, gx2, gy2, has_path);
                 has_path = 0;
                 is_grad = 1;
-                cur_r = cmd_stream[i];
-                cur_g = cmd_stream[i + 1];
-                cur_b = cmd_stream[i + 2];
-                cur_r1 = cmd_stream[i + 3];
-                cur_g1 = cmd_stream[i + 4];
-                cur_b1 = cmd_stream[i + 5];
-                gx1 = ht_read_f32(cmd_stream + i + 6);
-                gy1 = ht_read_f32(cmd_stream + i + 10);
-                gx2 = ht_read_f32(cmd_stream + i + 14);
-                gy2 = ht_read_f32(cmd_stream + i + 18);
-                i += 22;
+                cur_stops = ns;
+                gx1 = ht_read_f32(cmd_stream + i + 1);
+                gy1 = ht_read_f32(cmd_stream + i + 5);
+                gx2 = ht_read_f32(cmd_stream + i + 9);
+                gy2 = ht_read_f32(cmd_stream + i + 13);
+                i += 17;
+                for (int s = 0; s < ns; s++) {
+                    grad_locs[s] = (CGFloat)cmd_stream[i] / 100.0;
+                    grad_comps[s * 4 + 0] = (CGFloat)cmd_stream[i + 1] / 255.0;
+                    grad_comps[s * 4 + 1] = (CGFloat)cmd_stream[i + 2] / 255.0;
+                    grad_comps[s * 4 + 3] = 1.0;
+                    grad_comps[s * 4 + 2] = (CGFloat)cmd_stream[i + 3] / 255.0;
+                    if (s == 0) {
+                        cur_r = cmd_stream[i + 1];
+                        cur_g = cmd_stream[i + 2];
+                        cur_b = cmd_stream[i + 3];
+                    }
+                    i += 4;
+                }
                 break;
             }
-            case 0x12: { // BackgroundGradient(r0,g0,b0, r1,g1,b1, x1,y1,x2,y2)
-                if (i + 22 > cmd_len) { i = cmd_len; break; }
+            case 0x12: { // BackgroundGradient(num_stops, x1,y1,x2,y2, stops...)
+                if (i + 17 > cmd_len) { i = cmd_len; break; }
+                int ns = (int)cmd_stream[i];
+                if (ns < 2 || ns > 8 || i + 17 + (size_t)ns * 4 > cmd_len) { i = cmd_len; break; }
+                CGFloat bg_comps[32];
+                CGFloat bg_locs[8];
+                CGPoint p0 = CGPointMake((CGFloat)ht_read_f32(cmd_stream + i + 1), (CGFloat)ht_read_f32(cmd_stream + i + 5));
+                CGPoint p1 = CGPointMake((CGFloat)ht_read_f32(cmd_stream + i + 9), (CGFloat)ht_read_f32(cmd_stream + i + 13));
+                i += 17;
+                for (int s = 0; s < ns; s++) {
+                    bg_locs[s] = (CGFloat)cmd_stream[i] / 100.0;
+                    bg_comps[s * 4 + 0] = (CGFloat)cmd_stream[i + 1] / 255.0;
+                    bg_comps[s * 4 + 1] = (CGFloat)cmd_stream[i + 2] / 255.0;
+                    bg_comps[s * 4 + 2] = (CGFloat)cmd_stream[i + 3] / 255.0;
+                    bg_comps[s * 4 + 3] = 1.0;
+                    i += 4;
+                }
                 if (render_mode != 2) {
-                    CGFloat comps[8] = {
-                        (CGFloat)cmd_stream[i] / 255.0,
-                        (CGFloat)cmd_stream[i + 1] / 255.0,
-                        (CGFloat)cmd_stream[i + 2] / 255.0,
-                        1.0,
-                        (CGFloat)cmd_stream[i + 3] / 255.0,
-                        (CGFloat)cmd_stream[i + 4] / 255.0,
-                        (CGFloat)cmd_stream[i + 5] / 255.0,
-                        1.0
-                    };
-                    CGFloat locs[2] = { 0.0, 1.0 };
-                    CGGradientRef bg_grad = CGGradientCreateWithColorComponents(s_rgb_cs, comps, locs, 2);
-                    CGPoint p0 = CGPointMake((CGFloat)ht_read_f32(cmd_stream + i + 6), (CGFloat)ht_read_f32(cmd_stream + i + 10));
-                    CGPoint p1 = CGPointMake((CGFloat)ht_read_f32(cmd_stream + i + 14), (CGFloat)ht_read_f32(cmd_stream + i + 18));
+                    CGGradientRef bg_grad = CGGradientCreateWithColorComponents(s_rgb_cs, bg_comps, bg_locs, (size_t)ns);
                     CGContextDrawLinearGradient(ctx, bg_grad, p0, p1,
                         kCGGradientDrawsBeforeStartLocation | kCGGradientDrawsAfterEndLocation);
                     CGGradientRelease(bg_grad);
                 }
-                i += 22;
+                break;
+            }
+            case 0x13: { // BeginRadialGradientLayer(num_stops, cx, cy, r, stops...)
+                if (i + 13 > cmd_len) { i = cmd_len; break; }
+                int ns = (int)cmd_stream[i];
+                if (ns < 2 || ns > 8 || i + 13 + (size_t)ns * 4 > cmd_len) { i = cmd_len; break; }
+                ht_flush_layer(ctx, s_rgb_cs, render_mode, seam_stroke_w, is_grad,
+                               cur_r, cur_g, cur_b, cur_stops, grad_comps, grad_locs, gx1, gy1, gx2, gy2, has_path);
+                has_path = 0;
+                is_grad = 2;
+                cur_stops = ns;
+                gx1 = ht_read_f32(cmd_stream + i + 1);
+                gy1 = ht_read_f32(cmd_stream + i + 5);
+                gx2 = ht_read_f32(cmd_stream + i + 9); // radius
+                gy2 = 0.0f;
+                i += 13;
+                for (int s = 0; s < ns; s++) {
+                    grad_locs[s] = (CGFloat)cmd_stream[i] / 100.0;
+                    grad_comps[s * 4 + 0] = (CGFloat)cmd_stream[i + 1] / 255.0;
+                    grad_comps[s * 4 + 1] = (CGFloat)cmd_stream[i + 2] / 255.0;
+                    grad_comps[s * 4 + 2] = (CGFloat)cmd_stream[i + 3] / 255.0;
+                    grad_comps[s * 4 + 3] = 1.0;
+                    if (s == 0) {
+                        cur_r = cmd_stream[i + 1];
+                        cur_g = cmd_stream[i + 2];
+                        cur_b = cmd_stream[i + 3];
+                    }
+                    i += 4;
+                }
+                break;
+            }
+            case 0x14: { // BackgroundRadialGradient(num_stops, cx, cy, r, stops...)
+                if (i + 13 > cmd_len) { i = cmd_len; break; }
+                int ns = (int)cmd_stream[i];
+                if (ns < 2 || ns > 8 || i + 13 + (size_t)ns * 4 > cmd_len) { i = cmd_len; break; }
+                CGFloat bg_comps[32];
+                CGFloat bg_locs[8];
+                CGPoint c = CGPointMake((CGFloat)ht_read_f32(cmd_stream + i + 1), (CGFloat)ht_read_f32(cmd_stream + i + 5));
+                CGFloat rad = (CGFloat)ht_read_f32(cmd_stream + i + 9);
+                i += 13;
+                for (int s = 0; s < ns; s++) {
+                    bg_locs[s] = (CGFloat)cmd_stream[i] / 100.0;
+                    bg_comps[s * 4 + 0] = (CGFloat)cmd_stream[i + 1] / 255.0;
+                    bg_comps[s * 4 + 1] = (CGFloat)cmd_stream[i + 2] / 255.0;
+                    bg_comps[s * 4 + 2] = (CGFloat)cmd_stream[i + 3] / 255.0;
+                    bg_comps[s * 4 + 3] = 1.0;
+                    i += 4;
+                }
+                if (render_mode != 2) {
+                    CGGradientRef bg_grad = CGGradientCreateWithColorComponents(s_rgb_cs, bg_comps, bg_locs, (size_t)ns);
+                    CGContextDrawRadialGradient(ctx, bg_grad, c, 0.0, c, rad,
+                        kCGGradientDrawsBeforeStartLocation | kCGGradientDrawsAfterEndLocation);
+                    CGGradientRelease(bg_grad);
+                }
                 break;
             }
             case 0x01: { // MoveTo(x, y)
@@ -612,7 +690,7 @@ int32_t ht_rasterize_vector_bgra(
     }
 
     ht_flush_layer(ctx, s_rgb_cs, render_mode, seam_stroke_w, is_grad,
-                   cur_r, cur_g, cur_b, cur_r1, cur_g1, cur_b1, gx1, gy1, gx2, gy2, has_path);
+                   cur_r, cur_g, cur_b, cur_stops, grad_comps, grad_locs, gx1, gy1, gx2, gy2, has_path);
     CGContextRelease(ctx);
     return 0;
 }

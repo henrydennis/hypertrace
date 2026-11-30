@@ -10,7 +10,7 @@ use std::time::Instant;
 use crate::contour::{trace_color_contours, ParallelContourWorkspace, Pt16};
 use crate::curve::{fit_contour, CurveMode, CurveScratch, PathCmd};
 use crate::fused::{run_mega_fused_pipeline, FusedWorkspace};
-use crate::gradient::{GradientWorkspace, LayerFill, LinearGradient};
+use crate::gradient::{GradientWorkspace, LayerFill, LinearGradient, RadialGradient};
 use crate::palette::{ColorStyle, PaletteEngine, Rgb, MAX_COLORS};
 use crate::pool::FastPool;
 use crate::simd::{
@@ -123,17 +123,35 @@ fn push_bin_cmd(buf: &mut Vec<u8>, cmd: PathCmd) {
 
 #[inline(always)]
 fn push_grad_payload(buf: &mut Vec<u8>, opcode: u8, g: LinearGradient) {
+    let ns = (g.num_stops as usize).clamp(2, g.stops.len());
     buf.push(opcode);
-    buf.push(g.c0.r);
-    buf.push(g.c0.g);
-    buf.push(g.c0.b);
-    buf.push(g.c1.r);
-    buf.push(g.c1.g);
-    buf.push(g.c1.b);
+    buf.push(ns as u8);
     buf.extend_from_slice(&g.x1.to_ne_bytes());
     buf.extend_from_slice(&g.y1.to_ne_bytes());
     buf.extend_from_slice(&g.x2.to_ne_bytes());
     buf.extend_from_slice(&g.y2.to_ne_bytes());
+    for s in &g.stops[..ns] {
+        buf.push(s.offset_pct);
+        buf.push(s.rgb.r);
+        buf.push(s.rgb.g);
+        buf.push(s.rgb.b);
+    }
+}
+
+#[inline(always)]
+fn push_radial_payload(buf: &mut Vec<u8>, opcode: u8, g: RadialGradient) {
+    let ns = (g.num_stops as usize).clamp(2, g.stops.len());
+    buf.push(opcode);
+    buf.push(ns as u8);
+    buf.extend_from_slice(&g.cx.to_ne_bytes());
+    buf.extend_from_slice(&g.cy.to_ne_bytes());
+    buf.extend_from_slice(&g.r.to_ne_bytes());
+    for s in &g.stops[..ns] {
+        buf.push(s.offset_pct);
+        buf.push(s.rgb.r);
+        buf.push(s.rgb.g);
+        buf.push(s.rgb.b);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -522,6 +540,40 @@ impl TracerEngine {
                 (prep_us, q_us, c_us, dom, use_b)
             };
 
+        // Stage 4.5 (Optional): Gradient-Aware Region Merging + Multi-Stop OLS Fitting BEFORE Contouring!
+        // Collapses adjacent bands of smooth gradients into single merged objects, cutting contour count & time!
+        let dominant_color = if cfg.gradients && cfg.render_mode != RenderMode::Wireframe {
+            let active_mut: &mut [u8] = if use_labels_b {
+                &mut self.labels_b
+            } else {
+                &mut self.labels_a
+            };
+            if let Some(merged_dom) = self.grad_ws.merge_and_fit_gradients(
+                src,
+                src_w,
+                src_h,
+                src_stride,
+                fmt,
+                active_mut,
+                target_w,
+                target_h,
+                cfg.mirror,
+                &self.palette.colors,
+                cfg.color_style,
+                cfg.temporal_smooth,
+                true,
+                &mut self.contour_ws,
+                &self.pool,
+            ) {
+                merged_dom
+            } else {
+                dominant_color
+            }
+        } else {
+            self.grad_ws.set_solid(&self.palette.colors);
+            dominant_color
+        };
+
         let active_labels: &[u8] = if use_labels_b {
             &self.labels_b
         } else {
@@ -726,27 +778,6 @@ impl TracerEngine {
             }
         });
 
-        // Optional parallel OLS linear gradient fit (~10–25µs across any resolution!)
-        if cfg.gradients && cfg.render_mode != RenderMode::Wireframe {
-            self.grad_ws.fit_gradients_parallel(
-                src,
-                src_w,
-                src_h,
-                src_stride,
-                fmt,
-                active_labels,
-                target_w,
-                target_h,
-                cfg.mirror,
-                &self.palette.colors,
-                cfg.color_style,
-                cfg.temporal_smooth,
-                &self.pool,
-            );
-        } else {
-            self.grad_ws.set_solid(&self.palette.colors);
-        }
-
         // Adaptive seam-seal stroke width: crisp 0.55px at fine eps (0.3) so 1px text/leaves never bloat,
         // up to 1.35px at coarse eps (>= 1.2) so simplified Bezier seams stay 100% crack-free!
         let seam_stroke_w = (cfg.simplify_eps * 0.9 + 0.25).clamp(0.55, 1.35);
@@ -778,10 +809,16 @@ impl TracerEngine {
             self.last_cmd_frame.seam_stroke_w = seam_stroke_w;
             self.last_cmd_frame.cmds.clear();
 
-            // If dominant background layer has a fitted linear gradient, emit BackgroundGradient (0x12)
+            // If dominant background layer has a fitted gradient, emit BackgroundGradient (0x12 / 0x14)
             if cfg.render_mode != RenderMode::Wireframe {
-                if let Some(&LayerFill::Linear(bg_g)) = self.grad_ws.fills.get(dominant_color) {
-                    push_grad_payload(&mut self.last_cmd_frame.cmds, 0x12, bg_g);
+                match self.grad_ws.fills.get(dominant_color) {
+                    Some(&LayerFill::Linear(bg_g)) => {
+                        push_grad_payload(&mut self.last_cmd_frame.cmds, 0x12, bg_g);
+                    }
+                    Some(&LayerFill::Radial(bg_r)) => {
+                        push_radial_payload(&mut self.last_cmd_frame.cmds, 0x14, bg_r);
+                    }
+                    _ => {}
                 }
             }
 
@@ -802,6 +839,9 @@ impl TracerEngine {
                     }
                     LayerFill::Linear(g) => {
                         push_grad_payload(&mut self.last_cmd_frame.cmds, 0x11, g); // BeginGradientLayer
+                    }
+                    LayerFill::Radial(g) => {
+                        push_radial_payload(&mut self.last_cmd_frame.cmds, 0x13, g); // BeginRadialGradientLayer
                     }
                 }
                 self.last_cmd_frame.cmds.extend_from_slice(cb);
