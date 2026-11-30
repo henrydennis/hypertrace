@@ -22,7 +22,7 @@ use crate::camera::{
     camera_auth_status, list_camera_devices, render_demo_frame, FrameSlot, NativeCamera,
 };
 use crate::curve::CurveMode;
-use crate::palette::ColorStyle;
+use crate::palette::{ColorStyle, MAX_COLORS};
 use crate::simd::PixelFormat;
 use crate::svg::RenderMode;
 use crate::tracer::{TraceStats, TracerConfig, TracerEngine, VectorCmdFrame};
@@ -1253,7 +1253,7 @@ fn apply_cfg_params(params: &str, shared: &Arc<ServerShared>) {
                 }
                 "colors" => {
                     if let Ok(x) = v.parse::<usize>() {
-                        cfg.num_colors = x.clamp(2, 32);
+                        cfg.num_colors = x.clamp(2, MAX_COLORS);
                     }
                 }
                 "blur" => {

@@ -643,8 +643,25 @@ pub fn sobel_ink_to_padded_labels(
     });
 }
 
-/// Ultra-fast NEON-accelerated despeckle filter on the padded `(w+2) x (h+2)` label grid.
-/// NEON skips 16 flat pixels at a time in 2 cycles!
+#[inline(always)]
+pub(crate) fn despeckle_isolated_px(cv: u8, nv: u8, sv: u8, lv: u8, rv: u8) -> u8 {
+    // Preserve every pixel connected to at least 1 cardinal neighbor of the same color.
+    if nv == cv || sv == cv || lv == cv || rv == cv {
+        return cv;
+    }
+    // Truly isolated 1px dot: replace ONLY if >= 3 cardinal neighbors agree on a non-sentinel color.
+    // Kills salt-and-pepper sensor speckles while preserving 1px text, thin lines, AND 45-degree diagonals!
+    if nv != SENTINEL && ((nv == sv && (nv == lv || nv == rv)) || (nv == lv && nv == rv)) {
+        nv
+    } else if sv != SENTINEL && sv == lv && sv == rv {
+        sv
+    } else {
+        cv
+    }
+}
+
+/// Ultra-fast NEON-accelerated isolated-speckle filter on the padded `(w+2) x (h+2)` label grid.
+/// NEON skips 16 connected pixels at a time in 2 cycles!
 pub fn despeckle_padded_labels(
     src: &[u8],
     dst: &mut [u8],
@@ -687,11 +704,11 @@ pub fn despeckle_padded_labels(
                     let l = vld1q_u8(s_mid.add(x - 1));
                     let r = vld1q_u8(s_mid.add(x + 1));
 
-                    let all_eq = vandq_u8(
-                        vandq_u8(vceqq_u8(c, n), vceqq_u8(c, s)),
-                        vandq_u8(vceqq_u8(c, l), vceqq_u8(c, r)),
+                    let any_eq = vorrq_u8(
+                        vorrq_u8(vceqq_u8(c, n), vceqq_u8(c, s)),
+                        vorrq_u8(vceqq_u8(c, l), vceqq_u8(c, r)),
                     );
-                    if vminvq_u8(all_eq) == 0xFF {
+                    if vminvq_u8(any_eq) == 0xFF {
                         vst1q_u8(drow.add(x), c);
                         x += 16;
                         continue;
@@ -699,33 +716,13 @@ pub fn despeckle_padded_labels(
 
                     for k in 0..16 {
                         let px = x + k;
-                        let cv = *s_mid.add(px);
-                        let nv = *s_up.add(px);
-                        let sv = *s_dn.add(px);
-                        let lv = *s_mid.add(px - 1);
-                        let rv = *s_mid.add(px + 1);
-
-                        let same = (nv == cv) as u8
-                            + (sv == cv) as u8
-                            + (lv == cv) as u8
-                            + (rv == cv) as u8;
-                        if same >= 2 {
-                            *drow.add(px) = cv;
-                        } else if nv == sv && nv != SENTINEL {
-                            *drow.add(px) = nv;
-                        } else if lv == rv && lv != SENTINEL {
-                            *drow.add(px) = lv;
-                        } else if nv == lv && nv != SENTINEL {
-                            *drow.add(px) = nv;
-                        } else if sv == rv && sv != SENTINEL {
-                            *drow.add(px) = sv;
-                        } else if nv == rv && nv != SENTINEL {
-                            *drow.add(px) = nv;
-                        } else if sv == lv && sv != SENTINEL {
-                            *drow.add(px) = sv;
-                        } else {
-                            *drow.add(px) = cv;
-                        }
+                        *drow.add(px) = despeckle_isolated_px(
+                            *s_mid.add(px),
+                            *s_up.add(px),
+                            *s_dn.add(px),
+                            *s_mid.add(px - 1),
+                            *s_mid.add(px + 1),
+                        );
                     }
                     x += 16;
                 }
@@ -733,31 +730,33 @@ pub fn despeckle_padded_labels(
 
             while x <= w {
                 unsafe {
-                    let cv = *s_mid.add(x);
-                    let nv = *s_up.add(x);
-                    let sv = *s_dn.add(x);
-                    let lv = *s_mid.add(x - 1);
-                    let rv = *s_mid.add(x + 1);
-                    let same = (nv == cv) as u8
-                        + (sv == cv) as u8
-                        + (lv == cv) as u8
-                        + (rv == cv) as u8;
-                    if same >= 2 {
-                        *drow.add(x) = cv;
-                    } else if nv == sv && nv != SENTINEL {
-                        *drow.add(x) = nv;
-                    } else if lv == rv && lv != SENTINEL {
-                        *drow.add(x) = lv;
-                    } else if nv == lv && nv != SENTINEL {
-                        *drow.add(x) = nv;
-                    } else if sv == rv && sv != SENTINEL {
-                        *drow.add(x) = sv;
-                    } else {
-                        *drow.add(x) = cv;
-                    }
+                    *drow.add(x) = despeckle_isolated_px(
+                        *s_mid.add(x),
+                        *s_up.add(x),
+                        *s_dn.add(x),
+                        *s_mid.add(x - 1),
+                        *s_mid.add(x + 1),
+                    );
                 }
                 x += 1;
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_despeckle_isolated_preserves_lines_and_diagonals() {
+        // Isolated 1px speckle inside flat region -> killed
+        assert_eq!(despeckle_isolated_px(2, 1, 1, 1, 1), 1);
+        // Isolated 1px speckle next to 3 matching neighbors -> killed
+        assert_eq!(despeckle_isolated_px(2, 1, 3, 1, 1), 1);
+        // 1px horizontal/vertical line endpoint (1 matching cardinal neighbor) -> preserved!
+        assert_eq!(despeckle_isolated_px(2, 1, 1, 2, 1), 2);
+        // 1px 45-degree diagonal pixel (2 neighbors of A, 2 neighbors of B) -> preserved!
+        assert_eq!(despeckle_isolated_px(2, 1, 3, 1, 3), 2);
+    }
 }

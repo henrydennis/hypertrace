@@ -323,6 +323,7 @@ static inline float ht_read_f32(const uint8_t *p) {
 static inline void ht_flush_layer(
     CGContextRef ctx,
     uint32_t render_mode,
+    float seam_stroke_w,
     uint8_t r,
     uint8_t g,
     uint8_t b,
@@ -352,11 +353,11 @@ static inline void ht_flush_layer(
         CGContextSetRGBFillColor(ctx, rf, gf, bf, 1.0);
         CGContextEOFillPath(ctx);
     } else {
-        // FillSeamFree: matching 1.3px bevel seam-seal + even-odd fill (zero AA/Bezier gaps!)
+        // FillSeamFree: adaptive bevel seam-seal + even-odd fill (zero AA/Bezier gaps without bloating thin details!)
         CGContextSetLineJoin(ctx, kCGLineJoinBevel);
         CGContextSetRGBFillColor(ctx, rf, gf, bf, 1.0);
         CGContextSetRGBStrokeColor(ctx, rf, gf, bf, 1.0);
-        CGContextSetLineWidth(ctx, 1.3);
+        CGContextSetLineWidth(ctx, (CGFloat)(seam_stroke_w > 0.1f ? seam_stroke_w : 1.1f));
         CGContextDrawPath(ctx, kCGPathEOFillStroke);
     }
 }
@@ -370,6 +371,7 @@ int32_t ht_rasterize_vector_bgra(
     uint8_t bg_g,
     uint8_t bg_b,
     uint32_t render_mode,
+    float seam_stroke_w,
     const uint8_t *cmd_stream,
     size_t cmd_len,
     uint8_t *out_bgra
@@ -428,7 +430,7 @@ int32_t ht_rasterize_vector_bgra(
         switch (op) {
             case 0x10: { // BeginLayer(r, g, b)
                 if (i + 3 > cmd_len) { i = cmd_len; break; }
-                ht_flush_layer(ctx, render_mode, cur_r, cur_g, cur_b, has_path);
+                ht_flush_layer(ctx, render_mode, seam_stroke_w, cur_r, cur_g, cur_b, has_path);
                 has_path = 0;
                 cur_r = cmd_stream[i];
                 cur_g = cmd_stream[i + 1];
@@ -494,7 +496,7 @@ int32_t ht_rasterize_vector_bgra(
         }
     }
 
-    ht_flush_layer(ctx, render_mode, cur_r, cur_g, cur_b, has_path);
+    ht_flush_layer(ctx, render_mode, seam_stroke_w, cur_r, cur_g, cur_b, has_path);
     CGContextRelease(ctx);
     return 0;
 }

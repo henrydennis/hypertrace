@@ -20,7 +20,7 @@ use camera::{list_camera_devices, render_demo_frame};
 use curve::CurveMode;
 use image_io::load_image_rgba;
 use mpeg::{run_stream_pipeline, StreamOptions};
-use palette::ColorStyle;
+use palette::{ColorStyle, MAX_COLORS};
 use simd::PixelFormat;
 use svg::RenderMode;
 use tracer::{TracerConfig, TracerEngine};
@@ -62,11 +62,12 @@ MODES:
   --batch <IN_DIR> <OUT_DIR>     Parallel multi-core batch directory Image → SVG vectorizer
   --video <IN_VIDEO> <OUTPUT>    Video → Vector (.mp4/.ts hardware H.264, .html player, .svg anim, or dir/)
   --trace <INPUT> <OUTPUT>       Trace a single image (PNG/JPEG/HEIC/WebP/TIFF/PPM) to .svg
+  --eval <INPUT>                 Trace + rasterize + report exact SSIM (%), PSNR (dB), and timing
   --bench                        Run multi-resolution SIMD + heavy-noise speed benchmark
   --devices                      List available macOS AVFoundation cameras
 
 STREAM, BATCH & VIDEO OPTIONS:
-  --preset <NAME>                sqip | logo | photo | ink | plotter (auto-tunes trace settings)
+  --preset <NAME>                sqip | logo | photo | fidelity | ink | plotter (auto-tunes trace settings)
   --manifest <FILE.json>         Write JSON manifest of batch results (paths, sizes, timings)
   --data-uri                     Include RFC-ready data:image/svg+xml URIs in --manifest (auto on sqip)
   --out-width <PX>               Vector-upscaled output video width for --stream/--video (e.g. 1280, 1920, 3840)
@@ -79,9 +80,12 @@ STREAM, BATCH & VIDEO OPTIONS:
 ENGINE & SERVER OPTIONS:
   --port <N>                     HTTP/WebSocket/OBS server port (default: 8765)
   --device <IDX>                 Camera device index (default: 0)
-  --width <PX>                   Target trace width (default: 640; 0 = native for --trace/--batch)
-  --colors <N>                   Number of color layers 2..32 (default: 10)
-  --eps <FLOAT>                  RDP simplification tolerance in px (default: 1.2)
+  --width <PX>                   Target trace width (default: 960; 0 = native for --trace/--batch/--eval)
+  --colors <N>                   Number of color layers 2..128 (default: 14)
+  --eps <FLOAT>                  RDP simplification tolerance in px (default: 1.0)
+  --blur <0..3>                  NEON 3x3 binomial denoise passes (default: 1)
+  --despeckle <0|1>              Isolated 1px speckle filter (default: 1)
+  --smooth <0..3>                Clamped staircase smoothing passes (default: 1)
   --style <NAME>                 natural | pop | cyber | blueprint | ink | duotone | thermal | gameboy
   --curve <NAME>                 quad | cubic | poly (default: quad)
   --render <NAME>                smooth | pure | wireframe | cel (default: smooth)
@@ -382,6 +386,144 @@ fn run_static_trace(input: PathBuf, output: PathBuf, mut cfg: TracerConfig, num_
     );
 }
 
+fn run_eval(
+    input: PathBuf,
+    ppm_out: Option<PathBuf>,
+    mut cfg: TracerConfig,
+    num_threads: usize,
+) {
+    let img = match load_image_rgba(&input) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("Error loading image: {}", e);
+            std::process::exit(1);
+        }
+    };
+    if cfg.target_width == 0 {
+        cfg.target_width = img.width;
+    }
+    cfg.mirror = false;
+    cfg.temporal_smooth = false;
+
+    let mut engine = TracerEngine::new(num_threads);
+    let stats = engine.trace_frame_ex(
+        &img.rgba,
+        img.width,
+        img.height,
+        img.width * 4,
+        PixelFormat::Rgba,
+        &cfg,
+        true,
+        true,
+    );
+
+    let w = img.width;
+    let h = img.height;
+    let mut bgra = vec![0u8; w * h * 4];
+    if let Err(e) = engine.last_cmd_frame.rasterize_bgra(w, h, &mut bgra) {
+        eprintln!("Rasterize error: {}", e);
+        std::process::exit(1);
+    }
+
+    // Compute exact RGB PSNR + 8x8 Wang-Bovik Luma & RGB SSIM
+    let mut mse_sum = 0.0f64;
+    let mut orig_y = vec![0.0f64; w * h];
+    let mut rast_y = vec![0.0f64; w * h];
+    for i in 0..(w * h) {
+        let or = img.rgba[i * 4] as f64;
+        let og = img.rgba[i * 4 + 1] as f64;
+        let ob = img.rgba[i * 4 + 2] as f64;
+        let rb = bgra[i * 4] as f64;
+        let rg = bgra[i * 4 + 1] as f64;
+        let rr = bgra[i * 4 + 2] as f64;
+        let dr = or - rr;
+        let dg = og - rg;
+        let db = ob - rb;
+        mse_sum += dr * dr + dg * dg + db * db;
+        orig_y[i] = 0.299 * or + 0.587 * og + 0.114 * ob;
+        rast_y[i] = 0.299 * rr + 0.587 * rg + 0.114 * rb;
+    }
+    let mse = mse_sum / ((w * h * 3) as f64);
+    let psnr = if mse > 1e-9 {
+        10.0 * (255.0 * 255.0 / mse).log10()
+    } else {
+        99.99
+    };
+
+    // Standard 8x8 sliding-block SSIM (matches ffmpeg ssim closely!)
+    let c1 = (0.01f64 * 255.0).powi(2);
+    let c2 = (0.03f64 * 255.0).powi(2);
+    let mut ssim_sum = 0.0f64;
+    let mut win_cnt = 0u64;
+    let mut y = 0usize;
+    while y + 8 <= h {
+        let mut x = 0usize;
+        while x + 8 <= w {
+            let (mut sx, mut sy, mut sx2, mut sy2, mut sxy) = (0.0, 0.0, 0.0, 0.0, 0.0);
+            for dy in 0..8 {
+                let row = (y + dy) * w + x;
+                for dx in 0..8 {
+                    let a = orig_y[row + dx];
+                    let b = rast_y[row + dx];
+                    sx += a;
+                    sy += b;
+                    sx2 += a * a;
+                    sy2 += b * b;
+                    sxy += a * b;
+                }
+            }
+            let mx = sx / 64.0;
+            let my = sy / 64.0;
+            let vx = (sx2 / 64.0 - mx * mx).max(0.0);
+            let vy = (sy2 / 64.0 - my * my).max(0.0);
+            let cov = sxy / 64.0 - mx * my;
+            let num = (2.0 * mx * my + c1) * (2.0 * cov + c2);
+            let den = (mx * mx + my * my + c1) * (vx + vy + c2);
+            ssim_sum += num / den;
+            win_cnt += 1;
+            x += 4;
+        }
+        y += 4;
+    }
+    let ssim_pct = (ssim_sum / win_cnt.max(1) as f64) * 100.0;
+
+    if let Some(ref p_out) = ppm_out {
+        let mut ppm = Vec::with_capacity(w * h * 3 + 32);
+        ppm.extend_from_slice(format!("P6\n{} {}\n255\n", w, h).as_bytes());
+        for i in 0..(w * h) {
+            ppm.push(bgra[i * 4 + 2]);
+            ppm.push(bgra[i * 4 + 1]);
+            ppm.push(bgra[i * 4]);
+        }
+        if let Err(e) = std::fs::write(p_out, &ppm) {
+            eprintln!("Failed to write {}: {}", p_out.display(), e);
+        }
+    }
+
+    println!(
+        "EVAL {} ({}×{} → {}×{}) | K={} eps={:.2} blur={} desp={} sm={} {:?} | SSIM={:.2}% | PSNR={:.2} dB | {} µs (pal={}µ fused={}µ curve={}µ) | {} paths | {:.1} KB SVG",
+        input.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+        w,
+        h,
+        stats.width,
+        stats.height,
+        stats.num_colors,
+        cfg.simplify_eps,
+        cfg.blur_passes,
+        cfg.despeckle as u8,
+        cfg.smooth_passes,
+        cfg.curve_mode,
+        ssim_pct,
+        psnr,
+        stats.total_us,
+        stats.palette_us,
+        stats.quantize_us,
+        stats.curve_svg_us,
+        stats.num_contours,
+        stats.svg_bytes as f64 / 1024.0
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut cfg = TracerConfig::default();
@@ -394,6 +536,8 @@ fn main() {
     let mut do_bench = false;
     let mut do_devices = false;
     let mut trace_io: Option<(PathBuf, PathBuf)> = None;
+    let mut eval_input: Option<PathBuf> = None;
+    let mut eval_ppm_out: Option<PathBuf> = None;
     let mut batch_io: Option<(PathBuf, PathBuf)> = None;
     let mut video_io: Option<(PathBuf, PathBuf)> = None;
     let mut stream_io: Option<(String, String)> = None;
@@ -414,6 +558,9 @@ fn main() {
     let mut style_explicit = false;
     let mut curve_explicit = false;
     let mut render_explicit = false;
+    let mut blur_explicit = false;
+    let mut despeckle_explicit = false;
+    let mut smooth_explicit = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -446,8 +593,31 @@ fn main() {
             }
             "--colors" if i + 1 < args.len() => {
                 i += 1;
-                cfg.num_colors = args[i].parse().unwrap_or(10).clamp(2, 32);
+                cfg.num_colors = args[i].parse().unwrap_or(10).clamp(2, MAX_COLORS);
                 colors_explicit = true;
+            }
+            "--blur" if i + 1 < args.len() => {
+                i += 1;
+                cfg.blur_passes = args[i].parse::<u8>().unwrap_or(1).min(3);
+                blur_explicit = true;
+            }
+            "--despeckle" if i + 1 < args.len() => {
+                i += 1;
+                cfg.despeckle = !matches!(args[i].as_str(), "0" | "false" | "off" | "no");
+                despeckle_explicit = true;
+            }
+            "--smooth" if i + 1 < args.len() => {
+                i += 1;
+                cfg.smooth_passes = args[i].parse::<u8>().unwrap_or(1).min(4);
+                smooth_explicit = true;
+            }
+            "--eval" if i + 1 < args.len() => {
+                i += 1;
+                eval_input = Some(PathBuf::from(&args[i]));
+            }
+            "--eval-out" if i + 1 < args.len() => {
+                i += 1;
+                eval_ppm_out = Some(PathBuf::from(&args[i]));
             }
             "--eps" if i + 1 < args.len() => {
                 i += 1;
@@ -480,7 +650,7 @@ fn main() {
                         }
                     }
                     None => {
-                        eprintln!("Unknown preset '{}'. Valid: sqip, logo, photo, ink, plotter", args[i]);
+                        eprintln!("Unknown preset '{}'. Valid: sqip, logo, photo, fidelity, ink, plotter", args[i]);
                         std::process::exit(1);
                     }
                 }
@@ -571,6 +741,23 @@ fn main() {
         if render_explicit {
             cfg.render_mode = saved.render_mode;
         }
+        if blur_explicit {
+            cfg.blur_passes = saved.blur_passes;
+        }
+        if despeckle_explicit {
+            cfg.despeckle = saved.despeckle;
+        }
+        if smooth_explicit {
+            cfg.smooth_passes = saved.smooth_passes;
+        }
+    }
+
+    if let Some(inp) = eval_input {
+        if !width_explicit && !preset_set {
+            cfg.target_width = 0;
+        }
+        run_eval(inp, eval_ppm_out, cfg, num_threads);
+        return;
     }
 
     if do_devices {

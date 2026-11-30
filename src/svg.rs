@@ -334,6 +334,7 @@ impl<'a> PathWriter<'a> {
 }
 
 /// Assembles the complete SVG document from per-color pre-encoded `d="..."` buffers (< 5µs!).
+#[allow(clippy::too_many_arguments)]
 pub fn assemble_svg(
     out: &mut Vec<u8>,
     w: usize,
@@ -343,8 +344,16 @@ pub fn assemble_svg(
     color_paths: &[Vec<u8>],
     render_mode: RenderMode,
     skip_dominant_paths: bool,
+    seam_stroke_w: f32,
 ) {
     out.clear();
+
+    // Format seam stroke width once (e.g. "0.65", "1.10", "1.35")
+    let sw_100 = (seam_stroke_w.clamp(0.4, 2.0) * 100.0).round() as u32;
+    let sw_whole = sw_100 / 100;
+    let sw_frac = sw_100 % 100;
+    let sw_str = format!("{}.{:02}", sw_whole, sw_frac);
+    let sw_bytes = sw_str.as_bytes();
 
     // SVG header
     out.extend_from_slice(b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ");
@@ -382,8 +391,10 @@ pub fn assemble_svg(
                 push_hex_rgb(out, *rgb);
                 out.extend_from_slice(b"\" stroke=\"");
                 push_hex_rgb(out, *rgb);
+                out.extend_from_slice(b"\" stroke-width=\"");
+                out.extend_from_slice(sw_bytes);
                 out.extend_from_slice(
-                    b"\" stroke-width=\"1.4\" stroke-linejoin=\"bevel\" fill-rule=\"evenodd\" d=\"",
+                    b"\" stroke-linejoin=\"bevel\" fill-rule=\"evenodd\" d=\"",
                 );
             }
             RenderMode::FillPure => {

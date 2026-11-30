@@ -364,10 +364,11 @@
     <div class="section">
       <div class="sec-title">Vector Engine Tuning</div>
 
-      <div class="chip-grid three">
-        <button class="chip" onclick="applyDetail(640, 10, 1.2, 8, 1)">Fast 360p</button>
-        <button class="chip active" onclick="applyDetail(960, 14, 1.0, 8, 1)">Crisp HD</button>
-        <button class="chip" onclick="applyDetail(1280, 20, 0.8, 6, 1)">Ultra HD</button>
+      <div class="chip-grid">
+        <button class="chip" onclick="applyDetail(640, 10, 1.2, 8, 1, 0)">Fast 360p</button>
+        <button class="chip active" onclick="applyDetail(960, 14, 1.0, 8, 1, 0)">Crisp HD</button>
+        <button class="chip" onclick="applyDetail(1280, 24, 0.7, 4, 1, 1)">Ultra HD</button>
+        <button class="chip" onclick="applyDetail(960, 64, 0.35, 1, 0, 1)">90%+ Fidelity</button>
       </div>
 
       <div class="control">
@@ -377,7 +378,7 @@
 
       <div class="control">
         <div class="control-head"><span>Color Layers</span><span id="vColors">14</span></div>
-        <input type="range" id="rColors" min="2" max="32" step="1" value="14" oninput="pushCfg()">
+        <input type="range" id="rColors" min="2" max="96" step="1" value="14" oninput="pushCfg()">
       </div>
 
       <div class="control">
@@ -607,12 +608,16 @@ function setCurve(v) {
   pushCfg();
 }
 
-function applyDetail(w, colors, eps, area, blur) {
+function applyDetail(w, colors, eps, area, blur, curveMode) {
   document.getElementById('rWidth').value = w;
   document.getElementById('rColors').value = colors;
   document.getElementById('rEps').value = eps;
   document.getElementById('rArea').value = area;
   document.getElementById('rBlur').value = blur;
+  if (typeof curveMode === 'number') {
+    state.curve = curveMode;
+    document.querySelectorAll('[data-curve]').forEach(el => el.classList.toggle('active', +el.dataset.curve === curveMode));
+  }
   pushCfg();
 }
 
@@ -824,11 +829,11 @@ function flushCanvasLayer(renderMode, r, g, b, hasPath) {
     vecCtx.fillStyle = `rgb(${r},${g},${b})`;
     vecCtx.fill('evenodd');
   } else {
-    // Smooth Fill (Seam-Free): matching bevel stroke scaled with simplify_eps seals 100% of AA cracks & Bezier gaps!
+    // Smooth Fill (Seam-Free): adaptive bevel stroke scaled with simplify_eps seals 100% of AA cracks without bloating 1px details!
     const col = `rgb(${r},${g},${b})`;
     const epsVal = parseFloat(document.getElementById('rEps').value) || 1.0;
     vecCtx.strokeStyle = col;
-    vecCtx.lineWidth = Math.max(1.5, epsVal * 1.65);
+    vecCtx.lineWidth = Math.max(0.55, Math.min(1.4, epsVal * 0.9 + 0.25));
     vecCtx.lineJoin = 'bevel';
     vecCtx.stroke();
     vecCtx.fillStyle = col;

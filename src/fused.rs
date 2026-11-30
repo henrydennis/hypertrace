@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::contour::{ParallelContourWorkspace, ThreadSeedBucket, MAX_SEED_BUCKETS};
 use crate::palette::{Rgb, MAX_COLORS};
 use crate::pool::FastPool;
-use crate::simd::{PixelFormat, SENTINEL};
+use crate::simd::{despeckle_isolated_px, PixelFormat, SENTINEL};
+
+const MAX_NEON_K: usize = 24;
 
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::*;
@@ -86,6 +88,7 @@ pub fn run_mega_fused_pipeline(
     do_blur: bool,
     do_despeckle: bool,
     colors: &[Rgb],
+    lut: Option<&[u8]>,
     use_luma_ramp: bool,
     out_labels: &mut [u8],
     fused_ws: &mut FusedWorkspace,
@@ -99,13 +102,17 @@ pub fn run_mega_fused_pipeline(
     out_labels[(h + 1) * stride_l..(h + 2) * stride_l].fill(SENTINEL);
 
     let k = colors.len().min(MAX_COLORS);
-    let mut cr = [0u8; MAX_COLORS];
-    let mut cg = [0u8; MAX_COLORS];
-    let mut cb = [0u8; MAX_COLORS];
-    for i in 0..k {
-        cr[i] = colors[i].r;
-        cg[i] = colors[i].g;
-        cb[i] = colors[i].b;
+    let lut_ptr = lut.map_or(0usize, |l| l.as_ptr() as usize);
+    let neon_k = k.min(MAX_NEON_K);
+    let mut cr = [0u8; MAX_NEON_K];
+    let mut cg = [0u8; MAX_NEON_K];
+    let mut cb = [0u8; MAX_NEON_K];
+    if lut_ptr == 0 {
+        for i in 0..neon_k {
+            cr[i] = colors[i].r;
+            cg[i] = colors[i].g;
+            cb[i] = colors[i].b;
+        }
     }
 
     // Scale active workers with resolution: keep tiny frames on pure P-cores, unleash all cores on HD/FHD!
@@ -144,6 +151,7 @@ pub fn run_mega_fused_pipeline(
     pool.parallel_for(workers, move |tid, _| {
         let s_base = src_ptr as *const u8;
         let o_base = out_ptr as *mut u8;
+        let lut_base = lut_ptr as *const u8;
         let sc: &mut FusedStripScratch =
             unsafe { &mut *(strips_ptr as *mut FusedStripScratch).add(tid) };
         let bucket: &mut ThreadSeedBucket =
@@ -155,15 +163,17 @@ pub fn run_mega_fused_pipeline(
         // Preload centroid broadcast vectors ONCE per worker thread (zero inner-loop vdupq!)
         #[cfg(target_arch = "aarch64")]
         let (cr_v, cg_v, cb_v, idx_v) = unsafe {
-            let mut rv = [vdupq_n_u8(0); MAX_COLORS];
-            let mut gv = [vdupq_n_u8(0); MAX_COLORS];
-            let mut bv = [vdupq_n_u8(0); MAX_COLORS];
-            let mut iv = [vdupq_n_u8(0); MAX_COLORS];
-            for c in 0..k {
-                rv[c] = vdupq_n_u8(cr[c]);
-                gv[c] = vdupq_n_u8(cg[c]);
-                bv[c] = vdupq_n_u8(cb[c]);
-                iv[c] = vdupq_n_u8(c as u8);
+            let mut rv = [vdupq_n_u8(0); MAX_NEON_K];
+            let mut gv = [vdupq_n_u8(0); MAX_NEON_K];
+            let mut bv = [vdupq_n_u8(0); MAX_NEON_K];
+            let mut iv = [vdupq_n_u8(0); MAX_NEON_K];
+            if lut_ptr == 0 {
+                for c in 0..neon_k {
+                    rv[c] = vdupq_n_u8(cr[c]);
+                    gv[c] = vdupq_n_u8(cg[c]);
+                    bv[c] = vdupq_n_u8(cb[c]);
+                    iv[c] = vdupq_n_u8(c as u8);
+                }
             }
             (rv, gv, bv, iv)
         };
@@ -276,6 +286,7 @@ pub fn run_mega_fused_pipeline(
                             sc.rgb_b[s_mid].as_ptr(),
                             sc.rgb_b[s_dn].as_ptr(),
                             do_blur,
+                            lut_base,
                             &cr,
                             &cg,
                             &cb,
@@ -287,7 +298,7 @@ pub fn run_mega_fused_pipeline(
                             &cb_v,
                             #[cfg(target_arch = "aarch64")]
                             &idx_v,
-                            k,
+                            neon_k,
                             use_luma_ramp,
                             dst_row,
                             y,
@@ -340,6 +351,7 @@ pub fn run_mega_fused_pipeline(
                             sc.rgb_b[s_mid].as_ptr(),
                             sc.rgb_b[s_dn].as_ptr(),
                             do_blur,
+                            lut_base,
                             &cr,
                             &cg,
                             &cb,
@@ -351,7 +363,7 @@ pub fn run_mega_fused_pipeline(
                             &cb_v,
                             #[cfg(target_arch = "aarch64")]
                             &idx_v,
-                            k,
+                            neon_k,
                             use_luma_ramp,
                             lptr.add(1),
                             w,
@@ -735,10 +747,10 @@ unsafe fn quantize_32px_neon(
     r1: uint8x16_t,
     g1: uint8x16_t,
     b1: uint8x16_t,
-    cr_v: &[uint8x16_t; MAX_COLORS],
-    cg_v: &[uint8x16_t; MAX_COLORS],
-    cb_v: &[uint8x16_t; MAX_COLORS],
-    idx_v: &[uint8x16_t; MAX_COLORS],
+    cr_v: &[uint8x16_t; MAX_NEON_K],
+    cg_v: &[uint8x16_t; MAX_NEON_K],
+    cb_v: &[uint8x16_t; MAX_NEON_K],
+    idx_v: &[uint8x16_t; MAX_NEON_K],
     k: usize,
     use_luma_ramp: bool,
 ) -> (uint8x16_t, uint8x16_t) {
@@ -798,10 +810,10 @@ unsafe fn quantize_16px_neon(
     r: uint8x16_t,
     g: uint8x16_t,
     b: uint8x16_t,
-    cr_v: &[uint8x16_t; MAX_COLORS],
-    cg_v: &[uint8x16_t; MAX_COLORS],
-    cb_v: &[uint8x16_t; MAX_COLORS],
-    idx_v: &[uint8x16_t; MAX_COLORS],
+    cr_v: &[uint8x16_t; MAX_NEON_K],
+    cg_v: &[uint8x16_t; MAX_NEON_K],
+    cb_v: &[uint8x16_t; MAX_NEON_K],
+    idx_v: &[uint8x16_t; MAX_NEON_K],
     k: usize,
     use_luma_ramp: bool,
 ) -> uint8x16_t {
@@ -836,9 +848,9 @@ fn quantize_1px_scalar(
     r: u8,
     g: u8,
     b: u8,
-    cr: &[u8; MAX_COLORS],
-    cg: &[u8; MAX_COLORS],
-    cb: &[u8; MAX_COLORS],
+    cr: &[u8; MAX_NEON_K],
+    cg: &[u8; MAX_NEON_K],
+    cb: &[u8; MAX_NEON_K],
     k: usize,
     use_luma_ramp: bool,
 ) -> u8 {
@@ -876,18 +888,93 @@ unsafe fn vblur_and_quant_row(
     b_mid: *const u8,
     b_dn: *const u8,
     do_vblur: bool,
-    cr: &[u8; MAX_COLORS],
-    cg: &[u8; MAX_COLORS],
-    cb: &[u8; MAX_COLORS],
-    #[cfg(target_arch = "aarch64")] cr_v: &[uint8x16_t; MAX_COLORS],
-    #[cfg(target_arch = "aarch64")] cg_v: &[uint8x16_t; MAX_COLORS],
-    #[cfg(target_arch = "aarch64")] cb_v: &[uint8x16_t; MAX_COLORS],
-    #[cfg(target_arch = "aarch64")] idx_v: &[uint8x16_t; MAX_COLORS],
+    lut_base: *const u8,
+    cr: &[u8; MAX_NEON_K],
+    cg: &[u8; MAX_NEON_K],
+    cb: &[u8; MAX_NEON_K],
+    #[cfg(target_arch = "aarch64")] cr_v: &[uint8x16_t; MAX_NEON_K],
+    #[cfg(target_arch = "aarch64")] cg_v: &[uint8x16_t; MAX_NEON_K],
+    #[cfg(target_arch = "aarch64")] cb_v: &[uint8x16_t; MAX_NEON_K],
+    #[cfg(target_arch = "aarch64")] idx_v: &[uint8x16_t; MAX_NEON_K],
     k: usize,
     use_luma_ramp: bool,
     dst_lbl: *mut u8,
     w: usize,
 ) {
+    // O(1) L1-resident 5-bit Perceptual L2 LUT path (used for K > 24 or high-fidelity static mode!)
+    if !lut_base.is_null() {
+        let mut x = 0usize;
+        if do_vblur {
+            #[cfg(target_arch = "aarch64")]
+            {
+                let mut rb = [0u8; 16];
+                let mut gb = [0u8; 16];
+                let mut bb = [0u8; 16];
+                while x + 16 <= w {
+                    let rv = vhaddq_u8(
+                        vhaddq_u8(vld1q_u8(r_up.add(x)), vld1q_u8(r_dn.add(x))),
+                        vld1q_u8(r_mid.add(x)),
+                    );
+                    let gv = vhaddq_u8(
+                        vhaddq_u8(vld1q_u8(g_up.add(x)), vld1q_u8(g_dn.add(x))),
+                        vld1q_u8(g_mid.add(x)),
+                    );
+                    let bv = vhaddq_u8(
+                        vhaddq_u8(vld1q_u8(b_up.add(x)), vld1q_u8(b_dn.add(x))),
+                        vld1q_u8(b_mid.add(x)),
+                    );
+                    vst1q_u8(rb.as_mut_ptr(), rv);
+                    vst1q_u8(gb.as_mut_ptr(), gv);
+                    vst1q_u8(bb.as_mut_ptr(), bv);
+                    for i in 0..16 {
+                        let idx = ((*rb.get_unchecked(i) as usize >> 3) << 10)
+                            | ((*gb.get_unchecked(i) as usize >> 3) << 5)
+                            | (*bb.get_unchecked(i) as usize >> 3);
+                        *dst_lbl.add(x + i) = *lut_base.add(idx);
+                    }
+                    x += 16;
+                }
+            }
+            while x < w {
+                let r = ((*r_up.add(x) as u32 + 2 * (*r_mid.add(x) as u32) + *r_dn.add(x) as u32 + 2) >> 2) as usize;
+                let g = ((*g_up.add(x) as u32 + 2 * (*g_mid.add(x) as u32) + *g_dn.add(x) as u32 + 2) >> 2) as usize;
+                let b = ((*b_up.add(x) as u32 + 2 * (*b_mid.add(x) as u32) + *b_dn.add(x) as u32 + 2) >> 2) as usize;
+                let idx = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+                *dst_lbl.add(x) = *lut_base.add(idx);
+                x += 1;
+            }
+        } else {
+            // 4x unrolled O(1) L1-resident LUT lookup!
+            while x + 4 <= w {
+                let i0 = ((*r_mid.add(x) as usize >> 3) << 10)
+                    | ((*g_mid.add(x) as usize >> 3) << 5)
+                    | (*b_mid.add(x) as usize >> 3);
+                let i1 = ((*r_mid.add(x + 1) as usize >> 3) << 10)
+                    | ((*g_mid.add(x + 1) as usize >> 3) << 5)
+                    | (*b_mid.add(x + 1) as usize >> 3);
+                let i2 = ((*r_mid.add(x + 2) as usize >> 3) << 10)
+                    | ((*g_mid.add(x + 2) as usize >> 3) << 5)
+                    | (*b_mid.add(x + 2) as usize >> 3);
+                let i3 = ((*r_mid.add(x + 3) as usize >> 3) << 10)
+                    | ((*g_mid.add(x + 3) as usize >> 3) << 5)
+                    | (*b_mid.add(x + 3) as usize >> 3);
+                *dst_lbl.add(x) = *lut_base.add(i0);
+                *dst_lbl.add(x + 1) = *lut_base.add(i1);
+                *dst_lbl.add(x + 2) = *lut_base.add(i2);
+                *dst_lbl.add(x + 3) = *lut_base.add(i3);
+                x += 4;
+            }
+            while x < w {
+                let idx = ((*r_mid.add(x) as usize >> 3) << 10)
+                    | ((*g_mid.add(x) as usize >> 3) << 5)
+                    | (*b_mid.add(x) as usize >> 3);
+                *dst_lbl.add(x) = *lut_base.add(idx);
+                x += 1;
+            }
+        }
+        return;
+    }
+
     let mut x = 0usize;
     #[cfg(target_arch = "aarch64")]
     {
@@ -1012,13 +1099,14 @@ unsafe fn vblur_quant_and_seed_row(
     b_mid: *const u8,
     b_dn: *const u8,
     do_vblur: bool,
-    cr: &[u8; MAX_COLORS],
-    cg: &[u8; MAX_COLORS],
-    cb: &[u8; MAX_COLORS],
-    #[cfg(target_arch = "aarch64")] cr_v: &[uint8x16_t; MAX_COLORS],
-    #[cfg(target_arch = "aarch64")] cg_v: &[uint8x16_t; MAX_COLORS],
-    #[cfg(target_arch = "aarch64")] cb_v: &[uint8x16_t; MAX_COLORS],
-    #[cfg(target_arch = "aarch64")] idx_v: &[uint8x16_t; MAX_COLORS],
+    lut_base: *const u8,
+    cr: &[u8; MAX_NEON_K],
+    cg: &[u8; MAX_NEON_K],
+    cb: &[u8; MAX_NEON_K],
+    #[cfg(target_arch = "aarch64")] cr_v: &[uint8x16_t; MAX_NEON_K],
+    #[cfg(target_arch = "aarch64")] cg_v: &[uint8x16_t; MAX_NEON_K],
+    #[cfg(target_arch = "aarch64")] cb_v: &[uint8x16_t; MAX_NEON_K],
+    #[cfg(target_arch = "aarch64")] idx_v: &[uint8x16_t; MAX_NEON_K],
     k: usize,
     use_luma_ramp: bool,
     dst_row_padded: *mut u8,
@@ -1037,6 +1125,7 @@ unsafe fn vblur_quant_and_seed_row(
         b_mid,
         b_dn,
         do_vblur,
+        lut_base,
         cr,
         cg,
         cb,
@@ -1136,33 +1225,13 @@ unsafe fn despeckle_and_seed_row(
 
             for k in 0..16 {
                 let px = x + k;
-                let cv = *s_mid.add(px);
-                let nv = *s_up.add(px);
-                let sv = *s_dn.add(px);
-                let lv = *s_mid.add(px - 1);
-                let rv = *s_mid.add(px + 1);
-
-                let same = (nv == cv) as u8
-                    + (sv == cv) as u8
-                    + (lv == cv) as u8
-                    + (rv == cv) as u8;
-                let out_v = if same >= 2 {
-                    cv
-                } else if nv == sv && nv != SENTINEL {
-                    nv
-                } else if lv == rv && lv != SENTINEL {
-                    lv
-                } else if nv == lv && nv != SENTINEL {
-                    nv
-                } else if sv == rv && sv != SENTINEL {
-                    sv
-                } else if nv == rv && nv != SENTINEL {
-                    nv
-                } else if sv == lv && sv != SENTINEL {
-                    sv
-                } else {
-                    cv
-                };
+                let out_v = despeckle_isolated_px(
+                    *s_mid.add(px),
+                    *s_up.add(px),
+                    *s_dn.add(px),
+                    *s_mid.add(px - 1),
+                    *s_mid.add(px + 1),
+                );
 
                 *drow.add(px) = out_v;
                 let ci = out_v as usize;
@@ -1180,25 +1249,13 @@ unsafe fn despeckle_and_seed_row(
     }
 
     while x <= w {
-        let cv = *s_mid.add(x);
-        let nv = *s_up.add(x);
-        let sv = *s_dn.add(x);
-        let lv = *s_mid.add(x - 1);
-        let rv = *s_mid.add(x + 1);
-        let same = (nv == cv) as u8 + (sv == cv) as u8 + (lv == cv) as u8 + (rv == cv) as u8;
-        let out_v = if same >= 2 {
-            cv
-        } else if nv == sv && nv != SENTINEL {
-            nv
-        } else if lv == rv && lv != SENTINEL {
-            lv
-        } else if nv == lv && nv != SENTINEL {
-            nv
-        } else if sv == rv && sv != SENTINEL {
-            sv
-        } else {
-            cv
-        };
+        let out_v = despeckle_isolated_px(
+            *s_mid.add(x),
+            *s_up.add(x),
+            *s_dn.add(x),
+            *s_mid.add(x - 1),
+            *s_mid.add(x + 1),
+        );
         *drow.add(x) = out_v;
         let ci = out_v as usize;
         *bucket.counts.get_unchecked_mut(ci) += 1;

@@ -85,12 +85,19 @@ where
         return 0;
     }
 
-    // Fused Pt16->PtF conversion + Pass 1 of symmetric [0.25, 0.5, 0.25] staircase smoothing!
+    // Fused Pt16->PtF conversion + Pass 1 of corner-preserving clamped staircase smoothing!
+    // Because `raw` stores run-length-encoded turn vertices (NOT 1px steps), a naive [0.25, 0.5, 0.25]
+    // average across a long straight edge pulls rectangle/building/border corners inward by 25% of the
+    // edge length! Instead:
+    //  - 4-vertex axis-aligned rectangles (`n == 4`) are kept 100% exact (never shrunk to diamonds!).
+    //  - Macro corners where BOTH adjacent edges are >= 3px are preserved 100% sharp!
+    //  - Staircase vertices (adjacent step <= 2px) pull along each incident edge by at most 0.25px
+    //    (exact match to [0.25, 0.5, 0.25] on 1px diagonal staircases, max 0.35px displacement!).
     let passes = smooth_passes.min(4);
     scratch.work_a.clear();
     scratch.work_a.reserve(n);
 
-    if passes == 0 {
+    if passes == 0 || n <= 4 {
         for &p in raw {
             scratch.work_a.push(PtF {
                 x: p.x as f32,
@@ -99,30 +106,41 @@ where
         }
     } else if !touches_border {
         // ULTRA-FAST INTERIOR PATH (~97% of contours!): zero border branches, single fused pass!
+        #[inline(always)]
+        fn smooth_staircase_pt(prev: Pt16, cur: Pt16, next: Pt16) -> PtF {
+            let d1x = prev.x as i32 - cur.x as i32;
+            let d1y = prev.y as i32 - cur.y as i32;
+            let d2x = next.x as i32 - cur.x as i32;
+            let d2y = next.y as i32 - cur.y as i32;
+            let l1 = d1x.abs() + d1y.abs();
+            let l2 = d2x.abs() + d2y.abs();
+            if l1 >= 3 && l2 >= 3 {
+                return PtF {
+                    x: cur.x as f32,
+                    y: cur.y as f32,
+                };
+            }
+            let s1x = d1x.clamp(-1, 1) as f32;
+            let s1y = d1y.clamp(-1, 1) as f32;
+            let s2x = d2x.clamp(-1, 1) as f32;
+            let s2y = d2y.clamp(-1, 1) as f32;
+            PtF {
+                x: cur.x as f32 + 0.25 * (s1x + s2x),
+                y: cur.y as f32 + 0.25 * (s1y + s2y),
+            }
+        }
+
         let last = n - 1;
-        let p_last = raw[last];
-        let p0 = raw[0];
-        let p1 = raw[1];
-        scratch.work_a.push(PtF {
-            x: 0.25 * (p_last.x as f32 + p1.x as f32) + 0.5 * p0.x as f32,
-            y: 0.25 * (p_last.y as f32 + p1.y as f32) + 0.5 * p0.y as f32,
-        });
+        scratch.work_a.push(smooth_staircase_pt(raw[last], raw[0], raw[1]));
         for i in 1..last {
             let prev = unsafe { *raw.get_unchecked(i - 1) };
             let cur = unsafe { *raw.get_unchecked(i) };
             let next = unsafe { *raw.get_unchecked(i + 1) };
-            scratch.work_a.push(PtF {
-                x: 0.25 * (prev.x as f32 + next.x as f32) + 0.5 * cur.x as f32,
-                y: 0.25 * (prev.y as f32 + next.y as f32) + 0.5 * cur.y as f32,
-            });
+            scratch.work_a.push(smooth_staircase_pt(prev, cur, next));
         }
-        let p_prev = raw[last - 1];
-        scratch.work_a.push(PtF {
-            x: 0.25 * (p_prev.x as f32 + p0.x as f32) + 0.5 * p_last.x as f32,
-            y: 0.25 * (p_prev.y as f32 + p0.y as f32) + 0.5 * p_last.y as f32,
-        });
+        scratch.work_a.push(smooth_staircase_pt(raw[last - 1], raw[last], raw[0]));
     } else {
-        // Border-touching contour: pin vertices on frame edges so outer border stays razor-sharp
+        // Border-touching contour: pin vertices on frame edges + clamp staircase pull to <= 0.25px!
         for i in 0..n {
             let p = raw[i];
             let px = p.x as f32;
@@ -135,53 +153,69 @@ where
             }
             let prev = raw[if i == 0 { n - 1 } else { i - 1 }];
             let next = raw[if i + 1 == n { 0 } else { i + 1 }];
+            let d1x = prev.x as i32 - p.x as i32;
+            let d1y = prev.y as i32 - p.y as i32;
+            let d2x = next.x as i32 - p.x as i32;
+            let d2y = next.y as i32 - p.y as i32;
+            let l1 = d1x.abs() + d1y.abs();
+            let l2 = d2x.abs() + d2y.abs();
+            if l1 >= 3 && l2 >= 3 {
+                scratch.work_a.push(PtF { x: px, y: py });
+                continue;
+            }
             let nx = if on_bx {
                 px
             } else {
-                0.25 * (prev.x as f32 + next.x as f32) + 0.5 * px
+                px + 0.25 * (d1x.clamp(-1, 1) as f32 + d2x.clamp(-1, 1) as f32)
             };
             let ny = if on_by {
                 py
             } else {
-                0.25 * (prev.y as f32 + next.y as f32) + 0.5 * py
+                py + 0.25 * (d1y.clamp(-1, 1) as f32 + d2y.clamp(-1, 1) as f32)
             };
             scratch.work_a.push(PtF { x: nx, y: ny });
         }
     }
 
-    // Extra smoothing passes (only if smooth_passes >= 2)
-    for _ in 1..passes {
-        let len = scratch.work_a.len();
-        scratch.work_b.clear();
-        scratch.work_b.reserve(len);
-        if !touches_border {
+    // Extra smoothing passes (only if smooth_passes >= 2 and n > 4)
+    if n > 4 {
+        for _ in 1..passes {
+            let len = scratch.work_a.len();
+            scratch.work_b.clear();
+            scratch.work_b.reserve(len);
             for i in 0..len {
                 let p = scratch.work_a[i];
-                let prev = scratch.work_a[if i == 0 { len - 1 } else { i - 1 }];
-                let next = scratch.work_a[if i + 1 == len { 0 } else { i + 1 }];
-                scratch.work_b.push(PtF {
-                    x: 0.25 * (prev.x + next.x) + 0.5 * p.x,
-                    y: 0.25 * (prev.y + next.y) + 0.5 * p.y,
-                });
-            }
-        } else {
-            for i in 0..len {
-                let p = scratch.work_a[i];
-                let on_bx = p.x <= 0.01 || p.x >= img_w - 0.01;
-                let on_by = p.y <= 0.01 || p.y >= img_h - 0.01;
+                let on_bx = touches_border && (p.x <= 0.01 || p.x >= img_w - 0.01);
+                let on_by = touches_border && (p.y <= 0.01 || p.y >= img_h - 0.01);
                 if on_bx && on_by {
                     scratch.work_b.push(p);
                     continue;
                 }
                 let prev = scratch.work_a[if i == 0 { len - 1 } else { i - 1 }];
                 let next = scratch.work_a[if i + 1 == len { 0 } else { i + 1 }];
+                let d1x = prev.x - p.x;
+                let d1y = prev.y - p.y;
+                let d2x = next.x - p.x;
+                let d2y = next.y - p.y;
+                if (d1x.abs() + d1y.abs()) >= 3.0 && (d2x.abs() + d2y.abs()) >= 3.0 {
+                    scratch.work_b.push(p);
+                    continue;
+                }
                 scratch.work_b.push(PtF {
-                    x: if on_bx { p.x } else { 0.25 * (prev.x + next.x) + 0.5 * p.x },
-                    y: if on_by { p.y } else { 0.25 * (prev.y + next.y) + 0.5 * p.y },
+                    x: if on_bx {
+                        p.x
+                    } else {
+                        p.x + 0.25 * (d1x.clamp(-1.0, 1.0) + d2x.clamp(-1.0, 1.0))
+                    },
+                    y: if on_by {
+                        p.y
+                    } else {
+                        p.y + 0.25 * (d1y.clamp(-1.0, 1.0) + d2y.clamp(-1.0, 1.0))
+                    },
                 });
             }
+            std::mem::swap(&mut scratch.work_a, &mut scratch.work_b);
         }
-        std::mem::swap(&mut scratch.work_a, &mut scratch.work_b);
     }
 
     // 3. Closed-loop iterative Ramer-Douglas-Peucker simplification (fast-path tiny <= 4 loops!)
@@ -565,25 +599,37 @@ where
         if c1_corner && c2_corner {
             emit(PathCmd::LineTo(p2.x, p2.y));
         } else {
-            let cp1x = if c1_corner {
-                p1.x + (p2.x - p1.x) * 0.333
+            let seg_x = p2.x - p1.x;
+            let seg_y = p2.y - p1.y;
+            let seg_len2 = seg_x * seg_x + seg_y * seg_y;
+
+            let (cp1x, cp1y) = if c1_corner {
+                (p1.x + seg_x * 0.333, p1.y + seg_y * 0.333)
             } else {
-                p1.x + (p2.x - p0.x) * TENSION
+                let mut tx = (p2.x - p0.x) * TENSION;
+                let mut ty = (p2.y - p0.y) * TENSION;
+                let t_len2 = tx * tx + ty * ty;
+                // Zero-overshoot guard: prevent long-next-to-short chord mismatches from creating loops!
+                if t_len2 > 0.25 * seg_len2 && t_len2 > 1e-8 {
+                    let s = (0.25 * seg_len2 / t_len2).sqrt();
+                    tx *= s;
+                    ty *= s;
+                }
+                (p1.x + tx, p1.y + ty)
             };
-            let cp1y = if c1_corner {
-                p1.y + (p2.y - p1.y) * 0.333
+
+            let (cp2x, cp2y) = if c2_corner {
+                (p2.x - seg_x * 0.333, p2.y - seg_y * 0.333)
             } else {
-                p1.y + (p2.y - p0.y) * TENSION
-            };
-            let cp2x = if c2_corner {
-                p2.x - (p2.x - p1.x) * 0.333
-            } else {
-                p2.x - (p3.x - p1.x) * TENSION
-            };
-            let cp2y = if c2_corner {
-                p2.y - (p2.y - p1.y) * 0.333
-            } else {
-                p2.y - (p3.y - p1.y) * TENSION
+                let mut tx = (p3.x - p1.x) * TENSION;
+                let mut ty = (p3.y - p1.y) * TENSION;
+                let t_len2 = tx * tx + ty * ty;
+                if t_len2 > 0.25 * seg_len2 && t_len2 > 1e-8 {
+                    let s = (0.25 * seg_len2 / t_len2).sqrt();
+                    tx *= s;
+                    ty *= s;
+                }
+                (p2.x - tx, p2.y - ty)
             };
             emit(PathCmd::CubicTo(cp1x, cp1y, cp2x, cp2y, p2.x, p2.y));
         }
@@ -592,4 +638,73 @@ where
 
     emit(PathCmd::Close);
     nodes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_clamped_smoothing_preserves_rectangle_corners() {
+        let rect = [
+            Pt16 { x: 10, y: 0 },
+            Pt16 { x: 1990, y: 0 },
+            Pt16 { x: 1990, y: 20 },
+            Pt16 { x: 10, y: 20 },
+        ];
+        let mut sc = CurveScratch::new();
+        let mut cmds = Vec::new();
+        fit_contour(
+            &rect,
+            2000.0,
+            1000.0,
+            true,
+            1,
+            0.5,
+            115.0,
+            CurveMode::SmoothCubic,
+            &mut sc,
+            |c| cmds.push(c),
+        );
+        // Must preserve exact 1980px width (never shrink corners inward by 25%!)
+        assert_eq!(sc.work_a[0].x, 10.0);
+        assert_eq!(sc.work_a[1].x, 1990.0);
+        assert_eq!(sc.work_a[2].x, 1990.0);
+        assert_eq!(sc.work_a[3].x, 10.0);
+    }
+
+    #[test]
+    fn test_cubic_overshoot_clamped_on_long_to_short_edge() {
+        // 500px straight edge transitioning into a 1px step
+        let poly = [
+            Pt16 { x: 0, y: 0 },
+            Pt16 { x: 500, y: 0 },
+            Pt16 { x: 501, y: 1 },
+            Pt16 { x: 501, y: 50 },
+            Pt16 { x: 0, y: 50 },
+        ];
+        let mut sc = CurveScratch::new();
+        let mut cmds = Vec::new();
+        fit_contour(
+            &poly,
+            1000.0,
+            1000.0,
+            false,
+            1,
+            0.2,
+            115.0,
+            CurveMode::SmoothCubic,
+            &mut sc,
+            |c| cmds.push(c),
+        );
+        for cmd in &cmds {
+            match *cmd {
+                PathCmd::CubicTo(c1x, c1y, c2x, c2y, ex, ey) => {
+                    assert!(c1x <= 503.0 && c2x <= 503.0 && ex <= 503.0, "Overshoot in X: {:?}", cmd);
+                    assert!(c1y >= -2.0 && c2y >= -2.0 && ey >= -2.0, "Overshoot in Y: {:?}", cmd);
+                }
+                _ => {}
+            }
+        }
+    }
 }

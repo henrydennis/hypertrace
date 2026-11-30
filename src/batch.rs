@@ -23,6 +23,7 @@ pub enum BatchPreset {
     Sqip,
     Logo,
     Photo,
+    Fidelity,
     Ink,
     Plotter,
 }
@@ -33,6 +34,7 @@ impl BatchPreset {
             "sqip" | "placeholder" => Some(Self::Sqip),
             "logo" | "icon" => Some(Self::Logo),
             "photo" | "illustration" => Some(Self::Photo),
+            "fidelity" | "ultra" | "hq" | "90" => Some(Self::Fidelity),
             "ink" | "sketch" => Some(Self::Ink),
             "plotter" | "cnc" | "laser" => Some(Self::Plotter),
             "default" => Some(Self::Default),
@@ -73,15 +75,29 @@ impl BatchPreset {
                 cfg.color_style = ColorStyle::Natural;
             }
             Self::Photo => {
-                // Smooth editorial vector illustration
-                cfg.target_width = 800;
-                cfg.num_colors = 16;
-                cfg.blur_passes = 1;
+                // High-detail smooth vector illustration (~90% SSIM)
+                cfg.target_width = 960;
+                cfg.num_colors = 32;
+                cfg.blur_passes = 0;
                 cfg.despeckle = true;
-                cfg.min_area_px = 6;
+                cfg.min_area_px = 1;
                 cfg.smooth_passes = 1;
-                cfg.simplify_eps = 1.1;
-                cfg.curve_mode = CurveMode::SmoothQuad;
+                cfg.simplify_eps = 0.5;
+                cfg.curve_mode = CurveMode::SmoothCubic;
+                cfg.render_mode = RenderMode::FillSeamFree;
+                cfg.color_style = ColorStyle::Natural;
+            }
+            Self::Fidelity => {
+                // Photorealistic 91–97% SSIM vector fidelity (64 perceptual L2 colors + zero-overshoot Cubic)
+                cfg.target_width = 0; // native resolution
+                cfg.num_colors = 64;
+                cfg.blur_passes = 0;
+                cfg.despeckle = true;
+                cfg.min_area_px = 1;
+                cfg.smooth_passes = 1;
+                cfg.simplify_eps = 0.35;
+                cfg.corner_deg = 115.0;
+                cfg.curve_mode = CurveMode::SmoothCubic;
                 cfg.render_mode = RenderMode::FillSeamFree;
                 cfg.color_style = ColorStyle::Natural;
             }

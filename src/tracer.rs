@@ -29,6 +29,7 @@ extern "C" {
         bg_g: u8,
         bg_b: u8,
         render_mode: u32,
+        seam_stroke_w: f32,
         cmd_stream: *const u8,
         cmd_len: usize,
         out_bgra: *mut u8,
@@ -42,6 +43,7 @@ pub struct VectorCmdFrame {
     pub trace_h: usize,
     pub bg_rgb: Rgb,
     pub render_mode: RenderMode,
+    pub seam_stroke_w: f32,
     pub cmds: Vec<u8>,
 }
 
@@ -65,6 +67,7 @@ impl VectorCmdFrame {
                     self.bg_rgb.g,
                     self.bg_rgb.b,
                     self.render_mode as u32,
+                    self.seam_stroke_w,
                     self.cmds.as_ptr(),
                     self.cmds.len(),
                     out_bgra.as_mut_ptr(),
@@ -204,11 +207,12 @@ pub struct TracerEngine {
     labels_a: Vec<u8>,
     labels_b: Vec<u8>,
 
-    // Per-color L1-hot parallel workspaces: trace -> smooth -> RDP -> Bezier -> SVG/BinCmd in ONE pass!
+    // Per-color output path/command buffers (lazily allocated only for active colors!)
     color_paths: [Vec<u8>; MAX_COLORS],
     color_cmds: [Vec<u8>; MAX_COLORS],
-    color_scratches: [CurveScratch; MAX_COLORS],
-    color_raw_pts: [Vec<Pt16>; MAX_COLORS],
+    // Per-worker L1-hot reusable curve & contour scratch buffers (1 per thread, NOT 1 per color!)
+    worker_scratches: Vec<CurveScratch>,
+    worker_raw_pts: Vec<Vec<Pt16>>,
 
     // Final SVG output buffer (reused every frame!)
     pub svg_buf: Vec<u8>,
@@ -220,8 +224,16 @@ pub struct TracerEngine {
 
 impl TracerEngine {
     pub fn new(num_threads: usize) -> Self {
+        let pool = FastPool::new(num_threads);
+        let n_workers = pool.num_threads().max(1);
+        let mut worker_scratches = Vec::with_capacity(n_workers);
+        let mut worker_raw_pts = Vec::with_capacity(n_workers);
+        for _ in 0..n_workers {
+            worker_scratches.push(CurveScratch::new());
+            worker_raw_pts.push(Vec::with_capacity(2048));
+        }
         Self {
-            pool: FastPool::new(num_threads),
+            pool,
             palette: PaletteEngine::new(),
             fused_ws: FusedWorkspace::new(),
             contour_ws: ParallelContourWorkspace::new(),
@@ -231,16 +243,17 @@ impl TracerEngine {
             luma: Vec::new(),
             labels_a: Vec::new(),
             labels_b: Vec::new(),
-            color_paths: std::array::from_fn(|_| Vec::with_capacity(8192)),
+            color_paths: std::array::from_fn(|_| Vec::new()),
             color_cmds: std::array::from_fn(|_| Vec::new()),
-            color_scratches: std::array::from_fn(|_| CurveScratch::new()),
-            color_raw_pts: std::array::from_fn(|_| Vec::with_capacity(2048)),
+            worker_scratches,
+            worker_raw_pts,
             svg_buf: Vec::with_capacity(131072),
             last_cmd_frame: VectorCmdFrame {
                 trace_w: 0,
                 trace_h: 0,
                 bg_rgb: Rgb::new(0, 0, 0),
                 render_mode: RenderMode::FillSeamFree,
+                seam_stroke_w: 1.15,
                 cmds: Vec::new(),
             },
             prev_dominant_color: usize::MAX,
@@ -317,7 +330,15 @@ impl TracerEngine {
 
         self.ensure_labels(target_w, target_h);
 
-        // Stage 1: Direct-sample Adaptive Palette (~3-5µs, ZERO 32KB LUT rebuild!)
+        // Use the Mega-Fused Single-Pass Planar NEON L1 Pipeline for all standard modes up to 128 colors & 4K!
+        let use_mega_fused = cfg.color_style != ColorStyle::InkSketch && cfg.blur_passes <= 1;
+        // Use O(1) 5-bit Perceptual L2 LUT whenever K > 24 or static high-fidelity (> 14 colors);
+        // for live temporal video with K <= 24, use zero-LUT 32px dual-chain NEON!
+        let use_fused_lut = use_mega_fused
+            && cfg.color_style == ColorStyle::Natural
+            && (cfg.num_colors > 24 || (!cfg.temporal_smooth && cfg.num_colors > 14));
+
+        // Stage 1: Adaptive Perceptual Palette (Variance-Minimizing Median-Cut + Weighted L2 K-Means)
         let t_pal = Instant::now();
         self.palette.update_palette_direct(
             src,
@@ -328,17 +349,19 @@ impl TracerEngine {
             cfg.num_colors,
             cfg.color_style,
             cfg.temporal_smooth,
+            use_fused_lut,
+            &self.pool,
         );
         let palette_us = t_pal.elapsed().as_micros() as u32;
-
-        // Use the Mega-Fused Single-Pass Planar NEON L1 Pipeline for all standard modes up to 32 colors & 4K!
-        let use_mega_fused = cfg.color_style != ColorStyle::InkSketch
-            && cfg.blur_passes <= 1
-            && (cfg.color_style.is_luma_ramp() || self.palette.colors.len() <= 32);
 
         let (preprocess_us, quantize_us, contour_us, dominant_color, use_labels_b) =
             if use_mega_fused {
                 let t_fused = Instant::now();
+                let lut_opt = if use_fused_lut {
+                    Some(self.palette.lut.as_slice())
+                } else {
+                    None
+                };
                 let dom = run_mega_fused_pipeline(
                     src,
                     src_w,
@@ -351,6 +374,7 @@ impl TracerEngine {
                     cfg.blur_passes >= 1,
                     cfg.despeckle,
                     &self.palette.colors,
+                    lut_opt,
                     cfg.color_style.is_luma_ramp(),
                     &mut self.labels_a,
                     &mut self.fused_ws,
@@ -562,13 +586,17 @@ impl TracerEngine {
 
         let paths_base = self.color_paths.as_mut_ptr() as usize;
         let cmds_base = self.color_cmds.as_mut_ptr() as usize;
-        let scratches_base = self.color_scratches.as_mut_ptr() as usize;
-        let raw_pts_base = self.color_raw_pts.as_mut_ptr() as usize;
+        let scratches_base = self.worker_scratches.as_mut_ptr() as usize;
+        let raw_pts_base = self.worker_raw_pts.as_mut_ptr() as usize;
         let ws_ref = &self.contour_ws;
         let work_slice = &work_colors[..work_len];
 
         let workers = work_len.min(self.pool.num_threads());
-        self.pool.parallel_for(workers, |_, _| {
+        self.pool.parallel_for(workers, |tid, _| {
+            let scratch: &mut CurveScratch =
+                unsafe { &mut *(scratches_base as *mut CurveScratch).add(tid) };
+            let raw_pts: &mut Vec<Pt16> =
+                unsafe { &mut *(raw_pts_base as *mut Vec<Pt16>).add(tid) };
             loop {
                 let job_idx = next_job.fetch_add(1, Ordering::Relaxed);
                 if job_idx >= work_slice.len() {
@@ -585,11 +613,6 @@ impl TracerEngine {
                 if emit_cmds {
                     cmd_buf.clear();
                 }
-
-                let scratch: &mut CurveScratch =
-                    unsafe { &mut *(scratches_base as *mut CurveScratch).add(c_idx) };
-                let raw_pts: &mut Vec<Pt16> =
-                    unsafe { &mut *(raw_pts_base as *mut Vec<Pt16>).add(c_idx) };
 
                 let mut local_nodes = 0usize;
                 let mut local_contours = 0usize;
@@ -681,6 +704,10 @@ impl TracerEngine {
             }
         });
 
+        // Adaptive seam-seal stroke width: crisp 0.55px at fine eps (0.3) so 1px text/leaves never bloat,
+        // up to 1.35px at coarse eps (>= 1.2) so simplified Bezier seams stay 100% crack-free!
+        let seam_stroke_w = (cfg.simplify_eps * 0.9 + 0.25).clamp(0.55, 1.35);
+
         if emit_svg {
             assemble_svg(
                 &mut self.svg_buf,
@@ -691,6 +718,7 @@ impl TracerEngine {
                 &self.color_paths,
                 cfg.render_mode,
                 skip_dominant,
+                seam_stroke_w,
             );
         }
 
@@ -704,6 +732,7 @@ impl TracerEngine {
                 .copied()
                 .unwrap_or(Rgb::new(0, 0, 0));
             self.last_cmd_frame.render_mode = cfg.render_mode;
+            self.last_cmd_frame.seam_stroke_w = seam_stroke_w;
             self.last_cmd_frame.cmds.clear();
             for (c_idx, rgb) in self.palette.colors.iter().enumerate() {
                 if skip_dominant && c_idx == dominant_color && cfg.render_mode != RenderMode::Wireframe {

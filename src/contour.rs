@@ -36,7 +36,7 @@ pub struct ThreadSeedBucket {
 impl ThreadSeedBucket {
     pub fn new() -> Self {
         Self {
-            seeds: std::array::from_fn(|_| Vec::with_capacity(512)),
+            seeds: std::array::from_fn(|_| Vec::new()),
             counts: [0; MAX_COLORS],
         }
     }
