@@ -24,6 +24,7 @@ pub enum BatchPreset {
     Logo,
     Photo,
     Fidelity,
+    Gradient,
     Ink,
     Plotter,
 }
@@ -35,6 +36,7 @@ impl BatchPreset {
             "logo" | "icon" => Some(Self::Logo),
             "photo" | "illustration" => Some(Self::Photo),
             "fidelity" | "ultra" | "hq" | "90" => Some(Self::Fidelity),
+            "gradient" | "gradients" | "smooth" => Some(Self::Gradient),
             "ink" | "sketch" => Some(Self::Ink),
             "plotter" | "cnc" | "laser" => Some(Self::Plotter),
             "default" => Some(Self::Default),
@@ -88,7 +90,7 @@ impl BatchPreset {
                 cfg.color_style = ColorStyle::Natural;
             }
             Self::Fidelity => {
-                // Photorealistic 91–97% SSIM vector fidelity (64 perceptual L2 colors + zero-overshoot Cubic)
+                // Photorealistic 91–97% SSIM vector fidelity (64 perceptual L2 colors + zero-overshoot Cubic + gradients)
                 cfg.target_width = 0; // native resolution
                 cfg.num_colors = 64;
                 cfg.blur_passes = 0;
@@ -100,6 +102,22 @@ impl BatchPreset {
                 cfg.curve_mode = CurveMode::SmoothCubic;
                 cfg.render_mode = RenderMode::FillSeamFree;
                 cfg.color_style = ColorStyle::Natural;
+                cfg.gradients = true;
+            }
+            Self::Gradient => {
+                // Silky continuous-tone vector gradients with compact layer count!
+                cfg.target_width = 960;
+                cfg.num_colors = 24;
+                cfg.blur_passes = 0;
+                cfg.despeckle = true;
+                cfg.min_area_px = 1;
+                cfg.smooth_passes = 1;
+                cfg.simplify_eps = 0.5;
+                cfg.corner_deg = 115.0;
+                cfg.curve_mode = CurveMode::SmoothCubic;
+                cfg.render_mode = RenderMode::FillSeamFree;
+                cfg.color_style = ColorStyle::Natural;
+                cfg.gradients = true;
             }
             Self::Ink => {
                 cfg.target_width = 720;

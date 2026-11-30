@@ -25,28 +25,27 @@ const cvs = document.getElementById('c');
 const ctx = cvs.getContext('2d', { alpha: transparentBg });
 let pending = null;
 
-function flushLayer(renderMode, r, g, b, hasPath) {
+function flushLayer(renderMode, fillStyle, r, g, b, hasPath) {
   if (!hasPath) return;
   if (renderMode === 2) {
     ctx.strokeStyle = `rgb(${Math.max(55,r)},${Math.max(70,g)},${Math.max(95,b)})`;
     ctx.lineWidth = 1.1;
     ctx.stroke();
   } else if (renderMode === 3) {
-    ctx.fillStyle = `rgb(${r},${g},${b})`;
+    ctx.fillStyle = fillStyle;
     ctx.fill('evenodd');
     ctx.strokeStyle = '#11131a';
     ctx.lineWidth = 1.15;
     ctx.stroke();
   } else if (renderMode === 1) {
-    ctx.fillStyle = `rgb(${r},${g},${b})`;
+    ctx.fillStyle = fillStyle;
     ctx.fill('evenodd');
   } else {
-    const col = `rgb(${r},${g},${b})`;
-    ctx.strokeStyle = col;
-    ctx.lineWidth = 1.65;
+    ctx.strokeStyle = fillStyle;
+    ctx.lineWidth = 1.25;
     ctx.lineJoin = 'bevel';
     ctx.stroke();
-    ctx.fillStyle = col;
+    ctx.fillStyle = fillStyle;
     ctx.fill('evenodd');
   }
 }
@@ -73,7 +72,7 @@ function drawBinFrame(buf) {
   ctx.lineCap = 'round';
 
   let i = 49, len = buf.byteLength;
-  let cr = 0, cg = 0, cb = 0, hasPath = false;
+  let cr = 0, cg = 0, cb = 0, curFill = '#000', hasPath = false;
   ctx.beginPath();
 
   while (i < len) {
@@ -100,16 +99,43 @@ function drawBinFrame(buf) {
     } else if (op === 0x05) {
       ctx.closePath();
     } else if (op === 0x10) {
-      flushLayer(renderMode, cr, cg, cb, hasPath);
+      flushLayer(renderMode, curFill, cr, cg, cb, hasPath);
       ctx.beginPath();
       hasPath = false;
       cr = u8[i]; cg = u8[i + 1]; cb = u8[i + 2];
+      curFill = `rgb(${cr},${cg},${cb})`;
       i += 3;
+    } else if (op === 0x11) {
+      flushLayer(renderMode, curFill, cr, cg, cb, hasPath);
+      ctx.beginPath();
+      hasPath = false;
+      cr = u8[i]; cg = u8[i + 1]; cb = u8[i + 2];
+      const r1 = u8[i + 3], g1 = u8[i + 4], b1 = u8[i + 5];
+      const x1 = dv.getFloat32(i + 6, true), y1 = dv.getFloat32(i + 10, true);
+      const x2 = dv.getFloat32(i + 14, true), y2 = dv.getFloat32(i + 18, true);
+      const grad = ctx.createLinearGradient(x1, y1, x2, y2);
+      grad.addColorStop(0, `rgb(${cr},${cg},${cb})`);
+      grad.addColorStop(1, `rgb(${r1},${g1},${b1})`);
+      curFill = grad;
+      i += 22;
+    } else if (op === 0x12) {
+      if (!transparentBg && renderMode !== 2) {
+        const r0 = u8[i], g0 = u8[i + 1], b0 = u8[i + 2];
+        const r1 = u8[i + 3], g1 = u8[i + 4], b1 = u8[i + 5];
+        const x1 = dv.getFloat32(i + 6, true), y1 = dv.getFloat32(i + 10, true);
+        const x2 = dv.getFloat32(i + 14, true), y2 = dv.getFloat32(i + 18, true);
+        const bgGrad = ctx.createLinearGradient(x1, y1, x2, y2);
+        bgGrad.addColorStop(0, `rgb(${r0},${g0},${b0})`);
+        bgGrad.addColorStop(1, `rgb(${r1},${g1},${b1})`);
+        ctx.fillStyle = bgGrad;
+        ctx.fillRect(0, 0, w, h);
+      }
+      i += 22;
     } else {
       break;
     }
   }
-  flushLayer(renderMode, cr, cg, cb, hasPath);
+  flushLayer(renderMode, curFill, cr, cg, cb, hasPath);
 }
 
 let wsRef = null;

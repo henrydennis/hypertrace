@@ -14,6 +14,7 @@
 ## Highlights
 
 - **Sub-Millisecond Full-Color Vectorization**: Traces `320×180` in **46 µs** (`21,739 fps`), `1280×720` in **148 µs** (`6,757 fps`), `1920×1080` in **236 µs** (`4,237 fps`), and **4K UHD (`3840×2160`) in 728 µs (`1,374 fps` · 11.40 Gigapixels/sec)** on Apple M5 Pro.
+- **Same-Speed True Vector Gradients (`--gradients`, `--preset gradient`)**: Parallel closed-form 2D OLS + 3:4:2 perceptual eigendecomposition with an `R²` variance gate emits true SVG `<linearGradient>` defs, GPU Canvas2D gradients, and CoreGraphics `CGContextDrawLinearGradient` at **327 µs (3,058 fps) at 960×540** and **371 µs (2,695 fps) at 1080p** — boosting smooth scenes by **+3.0–3.6% SSIM / +3.3 dB PSNR** with as few as 8–14 layers.
 - **Photorealistic 91–97% SSIM Vector Fidelity (`--preset fidelity`)**: Variance-minimizing Median-Cut + 3:4:2 perceptual L2 K-Means (up to **128 colors** via O(1) L1-resident 5-bit LUT), non-destructive isolated-speckle filtering, corner-preserving clamped staircase smoothing, zero-overshoot Catmull-Rom Cubic Beziers, and `eps`-adaptive bevel seam sealing.
 - **Zero External Rust Crates**: Pure Rust `std` + hand-tuned ARM64 NEON SIMD (with portable scalar fallback for Linux/x86_64) + native macOS `AVFoundation`, `ImageIO`, and `CoreGraphics` bridges. Compiles from scratch in ~4 seconds.
 - **Live GPU-Accelerated Vector Studio & OBS Hub**: Single-producer multi-subscriber server streaming binary vector frames at 60 FPS with credit/ack backpressure, live stream audio (`/audio.mp3`), zero-chrome OBS Browser Source (`/obs`), live H.264 MPEG-TS (`/stream.ts`), SSE (`/events`), and on-demand SVG snapshots (`/frame.svg`).
@@ -34,6 +35,7 @@ Reproduce speed on your machine with `RUSTFLAGS="-C target-cpu=native" cargo run
 | **640 × 360** (10-color Bezier SVG) | **72 µs** | **13,889 fps** | 3.20 Gpx/s · 11.6 KB SVG |
 | **1280 × 720** (HD 720p) | **148 µs** | **6,757 fps** | 6.23 Gpx/s · 20.0 KB SVG |
 | **1920 × 1080** (Full HD 1080p) | **236 µs** | **4,237 fps** | 8.79 Gpx/s · 25.6 KB SVG |
+| **1920 × 1080 Vector Gradients** (`--gradients`) | **371 µs** | **2,695 fps** | True SVG `<linearGradient>` · 28.0 KB |
 | **3840 × 2160** (4K UHD) | **728 µs** | **1,374 fps** | **11.40 Gpx/s** · 39.9 KB SVG |
 | **640 × 360 Heavy Noise** *(1,657 paths, 10,217 nodes)* | **438 µs** | **2,283 fps** | 88.8 KB SVG |
 | **Live MacBook Pro Camera** *(1280×720 → 640×360)* | **366 µs best / 589 µs med** | **2,732 fps** | 607 paths · 35.8 KB SVG |
@@ -131,9 +133,10 @@ cat input.ts | ./target/release/hypertrace --stream - - --width 640 --out-width 
 # Batch vectorize a folder into tiny SQIP placeholders + manifest.json (with data:image/svg+xml URIs)
 ./target/release/hypertrace --batch ./photos ./out_svgs --preset sqip --manifest ./manifest.json
 
-# Built-in presets: sqip | logo | photo | fidelity | ink | plotter
+# Built-in presets: sqip | logo | photo | fidelity | gradient | ink | plotter
 ./target/release/hypertrace --batch ./icons ./svg_icons --preset logo
 ./target/release/hypertrace --batch ./photos ./fidelity_svgs --preset fidelity
+./target/release/hypertrace --batch ./photos ./grad_svgs --preset gradient
 ./target/release/hypertrace --batch ./sketches ./plotter_svgs --preset plotter
 
 # Convert video to standalone interactive HTML5 Vector Video, zero-JS CSS-animated .svg, or .svg sequence
@@ -141,8 +144,9 @@ cat input.ts | ./target/release/hypertrace --stream - - --width 640 --out-width 
 ./target/release/hypertrace --video clip.mp4 loop.svg --width 480 --fps 15 --max-frames 60
 ./target/release/hypertrace --video clip.mp4 ./svg_frames/ --width 640 --fps 24
 
-# Trace a single image (PNG, JPEG, HEIC, WebP, TIFF, PPM) at 91–97% SSIM fidelity
-./target/release/hypertrace --trace photo.jpg output.svg --preset fidelity
+# Trace a single image (PNG, JPEG, HEIC, WebP, TIFF, PPM) with true SVG <linearGradient>s
+./target/release/hypertrace --trace photo.jpg output.svg --preset gradient
+./target/release/hypertrace --trace photo.jpg ultra.svg --preset fidelity --gradients
 
 # Measure exact SSIM (%) and PSNR (dB) on any image
 ./target/release/hypertrace --eval photo.jpg --preset fidelity

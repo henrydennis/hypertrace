@@ -715,7 +715,7 @@ fn handle_connection(mut stream: TcpStream, shared: Arc<ServerShared>) -> std::i
             .map(|d| format!("\"{}\"", d.replace('"', "\\\"")))
             .collect();
         let body = format!(
-            "{{\"threads\":{},\"arch\":\"{}\",\"mode\":{},\"subscribers\":{},\"has_audio\":{},\"camera_status\":\"{}\",\"devices\":[{}],\"cfg\":{{\"width\":{},\"colors\":{},\"eps\":{:.2},\"smooth\":{},\"blur\":{},\"min_area\":{},\"corner\":{:.0},\"style\":{},\"render\":{},\"curve\":{},\"despeckle\":{},\"temporal\":{},\"mirror\":{}}}}}",
+            "{{\"threads\":{},\"arch\":\"{}\",\"mode\":{},\"subscribers\":{},\"has_audio\":{},\"camera_status\":\"{}\",\"devices\":[{}],\"cfg\":{{\"width\":{},\"colors\":{},\"eps\":{:.2},\"smooth\":{},\"blur\":{},\"min_area\":{},\"corner\":{:.0},\"style\":{},\"render\":{},\"curve\":{},\"despeckle\":{},\"temporal\":{},\"mirror\":{},\"gradients\":{}}}}}",
             shared.num_threads,
             std::env::consts::ARCH,
             mode,
@@ -735,7 +735,8 @@ fn handle_connection(mut stream: TcpStream, shared: Arc<ServerShared>) -> std::i
             cfg.curve_mode as u8,
             cfg.despeckle,
             cfg.temporal_smooth,
-            cfg.mirror
+            cfg.mirror,
+            cfg.gradients
         );
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1304,6 +1305,7 @@ fn apply_cfg_params(params: &str, shared: &Arc<ServerShared>) {
                 }
                 "temporal" => cfg.temporal_smooth = v == "1" || v == "true",
                 "mirror" => cfg.mirror = v == "1" || v == "true",
+                "gradients" => cfg.gradients = v == "1" || v == "true",
                 _ => {}
             }
         }

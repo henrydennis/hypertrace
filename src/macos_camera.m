@@ -322,11 +322,20 @@ static inline float ht_read_f32(const uint8_t *p) {
 
 static inline void ht_flush_layer(
     CGContextRef ctx,
+    CGColorSpaceRef cs,
     uint32_t render_mode,
     float seam_stroke_w,
+    int is_grad,
     uint8_t r,
     uint8_t g,
     uint8_t b,
+    uint8_t r1,
+    uint8_t g1,
+    uint8_t b1,
+    float gx1,
+    float gy1,
+    float gx2,
+    float gy2,
     int has_path
 ) {
     if (!has_path) return;
@@ -342,7 +351,65 @@ static inline void ht_flush_layer(
         CGContextSetRGBStrokeColor(ctx, wr, wg, wb, 1.0);
         CGContextSetLineWidth(ctx, 1.1);
         CGContextStrokePath(ctx);
-    } else if (render_mode == 3) {
+        return;
+    }
+
+    if (is_grad) {
+        CGFloat comps[8] = {
+            rf, gf, bf, 1.0,
+            (CGFloat)r1 / 255.0, (CGFloat)g1 / 255.0, (CGFloat)b1 / 255.0, 1.0
+        };
+        CGFloat locs[2] = { 0.0, 1.0 };
+        CGGradientRef grad = CGGradientCreateWithColorComponents(cs, comps, locs, 2);
+        CGPoint p0 = CGPointMake((CGFloat)gx1, (CGFloat)gy1);
+        CGPoint p1 = CGPointMake((CGFloat)gx2, (CGFloat)gy2);
+        CGGradientDrawingOptions opts = kCGGradientDrawsBeforeStartLocation | kCGGradientDrawsAfterEndLocation;
+
+        if (render_mode == 1) {
+            CGContextSaveGState(ctx);
+            CGContextEOClip(ctx);
+            CGContextDrawLinearGradient(ctx, grad, p0, p1, opts);
+            CGContextRestoreGState(ctx);
+        } else if (render_mode == 3) {
+            CGPathRef path = CGContextCopyPath(ctx);
+            CGContextSaveGState(ctx);
+            CGContextEOClip(ctx);
+            CGContextDrawLinearGradient(ctx, grad, p0, p1, opts);
+            CGContextRestoreGState(ctx);
+            if (path) {
+                CGContextBeginPath(ctx);
+                CGContextAddPath(ctx, path);
+                CGContextSetRGBStrokeColor(ctx, 17.0 / 255.0, 19.0 / 255.0, 26.0 / 255.0, 1.0);
+                CGContextSetLineWidth(ctx, 1.15);
+                CGContextStrokePath(ctx);
+                CGPathRelease(path);
+            }
+        } else {
+            // FillSeamFree with matching gradient bevel seam-seal + even-odd gradient fill
+            CGPathRef path = CGContextCopyPath(ctx);
+            CGContextSaveGState(ctx);
+            CGContextSetLineJoin(ctx, kCGLineJoinBevel);
+            CGContextSetLineWidth(ctx, (CGFloat)(seam_stroke_w > 0.1f ? seam_stroke_w : 1.1f));
+            CGContextReplacePathWithStrokedPath(ctx);
+            CGContextClip(ctx);
+            CGContextDrawLinearGradient(ctx, grad, p0, p1, opts);
+            CGContextRestoreGState(ctx);
+            if (path) {
+                CGContextSaveGState(ctx);
+                CGContextBeginPath(ctx);
+                CGContextAddPath(ctx, path);
+                CGContextEOClip(ctx);
+                CGContextDrawLinearGradient(ctx, grad, p0, p1, opts);
+                CGContextRestoreGState(ctx);
+                CGPathRelease(path);
+            }
+        }
+        CGContextBeginPath(ctx);
+        CGGradientRelease(grad);
+        return;
+    }
+
+    if (render_mode == 3) {
         // Comic Cel (fill + crisp dark outline)
         CGContextSetRGBFillColor(ctx, rf, gf, bf, 1.0);
         CGContextSetRGBStrokeColor(ctx, 17.0 / 255.0, 19.0 / 255.0, 26.0 / 255.0, 1.0);
@@ -422,6 +489,9 @@ int32_t ht_rasterize_vector_bgra(
     CGContextScaleCTM(ctx, (CGFloat)out_w / (CGFloat)trace_w, -((CGFloat)out_h / (CGFloat)trace_h));
 
     uint8_t cur_r = 0, cur_g = 0, cur_b = 0;
+    uint8_t cur_r1 = 0, cur_g1 = 0, cur_b1 = 0;
+    float gx1 = 0.0f, gy1 = 0.0f, gx2 = 0.0f, gy2 = 0.0f;
+    int is_grad = 0;
     int has_path = 0;
     size_t i = 0;
 
@@ -430,12 +500,57 @@ int32_t ht_rasterize_vector_bgra(
         switch (op) {
             case 0x10: { // BeginLayer(r, g, b)
                 if (i + 3 > cmd_len) { i = cmd_len; break; }
-                ht_flush_layer(ctx, render_mode, seam_stroke_w, cur_r, cur_g, cur_b, has_path);
+                ht_flush_layer(ctx, s_rgb_cs, render_mode, seam_stroke_w, is_grad,
+                               cur_r, cur_g, cur_b, cur_r1, cur_g1, cur_b1, gx1, gy1, gx2, gy2, has_path);
                 has_path = 0;
+                is_grad = 0;
                 cur_r = cmd_stream[i];
                 cur_g = cmd_stream[i + 1];
                 cur_b = cmd_stream[i + 2];
                 i += 3;
+                break;
+            }
+            case 0x11: { // BeginGradientLayer(r0,g0,b0, r1,g1,b1, x1,y1,x2,y2)
+                if (i + 22 > cmd_len) { i = cmd_len; break; }
+                ht_flush_layer(ctx, s_rgb_cs, render_mode, seam_stroke_w, is_grad,
+                               cur_r, cur_g, cur_b, cur_r1, cur_g1, cur_b1, gx1, gy1, gx2, gy2, has_path);
+                has_path = 0;
+                is_grad = 1;
+                cur_r = cmd_stream[i];
+                cur_g = cmd_stream[i + 1];
+                cur_b = cmd_stream[i + 2];
+                cur_r1 = cmd_stream[i + 3];
+                cur_g1 = cmd_stream[i + 4];
+                cur_b1 = cmd_stream[i + 5];
+                gx1 = ht_read_f32(cmd_stream + i + 6);
+                gy1 = ht_read_f32(cmd_stream + i + 10);
+                gx2 = ht_read_f32(cmd_stream + i + 14);
+                gy2 = ht_read_f32(cmd_stream + i + 18);
+                i += 22;
+                break;
+            }
+            case 0x12: { // BackgroundGradient(r0,g0,b0, r1,g1,b1, x1,y1,x2,y2)
+                if (i + 22 > cmd_len) { i = cmd_len; break; }
+                if (render_mode != 2) {
+                    CGFloat comps[8] = {
+                        (CGFloat)cmd_stream[i] / 255.0,
+                        (CGFloat)cmd_stream[i + 1] / 255.0,
+                        (CGFloat)cmd_stream[i + 2] / 255.0,
+                        1.0,
+                        (CGFloat)cmd_stream[i + 3] / 255.0,
+                        (CGFloat)cmd_stream[i + 4] / 255.0,
+                        (CGFloat)cmd_stream[i + 5] / 255.0,
+                        1.0
+                    };
+                    CGFloat locs[2] = { 0.0, 1.0 };
+                    CGGradientRef bg_grad = CGGradientCreateWithColorComponents(s_rgb_cs, comps, locs, 2);
+                    CGPoint p0 = CGPointMake((CGFloat)ht_read_f32(cmd_stream + i + 6), (CGFloat)ht_read_f32(cmd_stream + i + 10));
+                    CGPoint p1 = CGPointMake((CGFloat)ht_read_f32(cmd_stream + i + 14), (CGFloat)ht_read_f32(cmd_stream + i + 18));
+                    CGContextDrawLinearGradient(ctx, bg_grad, p0, p1,
+                        kCGGradientDrawsBeforeStartLocation | kCGGradientDrawsAfterEndLocation);
+                    CGGradientRelease(bg_grad);
+                }
+                i += 22;
                 break;
             }
             case 0x01: { // MoveTo(x, y)
@@ -496,7 +611,8 @@ int32_t ht_rasterize_vector_bgra(
         }
     }
 
-    ht_flush_layer(ctx, render_mode, seam_stroke_w, cur_r, cur_g, cur_b, has_path);
+    ht_flush_layer(ctx, s_rgb_cs, render_mode, seam_stroke_w, is_grad,
+                   cur_r, cur_g, cur_b, cur_r1, cur_g1, cur_b1, gx1, gy1, gx2, gy2, has_path);
     CGContextRelease(ctx);
     return 0;
 }

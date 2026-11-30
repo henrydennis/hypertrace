@@ -4,6 +4,7 @@
 //! implicit repeated-command elision, and zero-drift half-pixel pen tracking.
 
 use crate::curve::PathCmd;
+use crate::gradient::LayerFill;
 use crate::palette::Rgb;
 
 const DEC_LUT: &[u8; 200] = b"00010203040506070809\
@@ -333,13 +334,32 @@ impl<'a> PathWriter<'a> {
     }
 }
 
-/// Assembles the complete SVG document from per-color pre-encoded `d="..."` buffers (< 5µs!).
+#[inline]
+fn push_i32_coord(buf: &mut Vec<u8>, v: f32) {
+    let iv = v.round() as i32;
+    if iv < 0 {
+        buf.push(b'-');
+        push_u32(buf, (-iv) as u32);
+    } else {
+        push_u32(buf, iv as u32);
+    }
+}
+
+#[inline]
+fn push_grad_ref(buf: &mut Vec<u8>, c_idx: usize) {
+    buf.extend_from_slice(b"url(#g");
+    push_u32(buf, c_idx as u32);
+    buf.push(b')');
+}
+
+/// Assembles the complete SVG document from per-color pre-encoded `d="..."` buffers (< 8µs!).
+/// Emits compact `<defs><linearGradient>` elements ONLY for layers with fitted linear gradients!
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_svg(
     out: &mut Vec<u8>,
     w: usize,
     h: usize,
-    colors: &[Rgb],
+    fills: &[LayerFill],
     dominant_color: usize,
     color_paths: &[Vec<u8>],
     render_mode: RenderMode,
@@ -366,17 +386,56 @@ pub fn assemble_svg(
     push_u32(out, h as u32);
     out.extend_from_slice(b"\">");
 
-    // Full-bleed background rect
+    // Emit <defs> ONLY if at least one visible layer uses a linear gradient (zero overhead when solid!)
+    if render_mode != RenderMode::Wireframe {
+        let mut has_defs = false;
+        for (c_idx, fill) in fills.iter().enumerate() {
+            if let LayerFill::Linear(g) = fill {
+                let is_bg = c_idx == dominant_color;
+                let has_path = !color_paths[c_idx].is_empty();
+                if !is_bg && !has_path {
+                    continue;
+                }
+                if !has_defs {
+                    out.extend_from_slice(b"<defs>");
+                    has_defs = true;
+                }
+                out.extend_from_slice(b"<linearGradient id=\"g");
+                push_u32(out, c_idx as u32);
+                out.extend_from_slice(b"\" gradientUnits=\"userSpaceOnUse\" x1=\"");
+                push_i32_coord(out, g.x1);
+                out.extend_from_slice(b"\" y1=\"");
+                push_i32_coord(out, g.y1);
+                out.extend_from_slice(b"\" x2=\"");
+                push_i32_coord(out, g.x2);
+                out.extend_from_slice(b"\" y2=\"");
+                push_i32_coord(out, g.y2);
+                out.extend_from_slice(b"\"><stop offset=\"0%\" stop-color=\"");
+                push_hex_rgb(out, g.c0);
+                out.extend_from_slice(b"\"/><stop offset=\"100%\" stop-color=\"");
+                push_hex_rgb(out, g.c1);
+                out.extend_from_slice(b"\"/></linearGradient>");
+            }
+        }
+        if has_defs {
+            out.extend_from_slice(b"</defs>");
+        }
+    }
+
+    // Full-bleed background rect (supports solid OR smooth linear gradient!)
     if render_mode == RenderMode::Wireframe {
         out.extend_from_slice(b"<rect width=\"100%\" height=\"100%\" fill=\"#07090f\"/>");
-    } else if dominant_color < colors.len() {
+    } else if dominant_color < fills.len() {
         out.extend_from_slice(b"<rect width=\"100%\" height=\"100%\" fill=\"");
-        push_hex_rgb(out, colors[dominant_color]);
+        match fills[dominant_color] {
+            LayerFill::Solid(rgb) => push_hex_rgb(out, rgb),
+            LayerFill::Linear(_) => push_grad_ref(out, dominant_color),
+        }
         out.extend_from_slice(b"\"/>");
     }
 
     // Emit each color's combined evenodd <path> element
-    for (c_idx, rgb) in colors.iter().enumerate() {
+    for (c_idx, &fill) in fills.iter().enumerate() {
         if skip_dominant_paths && c_idx == dominant_color && render_mode != RenderMode::Wireframe {
             continue;
         }
@@ -388,9 +447,18 @@ pub fn assemble_svg(
         match render_mode {
             RenderMode::FillSeamFree => {
                 out.extend_from_slice(b"<path fill=\"");
-                push_hex_rgb(out, *rgb);
-                out.extend_from_slice(b"\" stroke=\"");
-                push_hex_rgb(out, *rgb);
+                match fill {
+                    LayerFill::Solid(rgb) => {
+                        push_hex_rgb(out, rgb);
+                        out.extend_from_slice(b"\" stroke=\"");
+                        push_hex_rgb(out, rgb);
+                    }
+                    LayerFill::Linear(_) => {
+                        push_grad_ref(out, c_idx);
+                        out.extend_from_slice(b"\" stroke=\"");
+                        push_grad_ref(out, c_idx);
+                    }
+                }
                 out.extend_from_slice(b"\" stroke-width=\"");
                 out.extend_from_slice(sw_bytes);
                 out.extend_from_slice(
@@ -399,10 +467,14 @@ pub fn assemble_svg(
             }
             RenderMode::FillPure => {
                 out.extend_from_slice(b"<path fill=\"");
-                push_hex_rgb(out, *rgb);
+                match fill {
+                    LayerFill::Solid(rgb) => push_hex_rgb(out, rgb),
+                    LayerFill::Linear(_) => push_grad_ref(out, c_idx),
+                }
                 out.extend_from_slice(b"\" fill-rule=\"evenodd\" d=\"");
             }
             RenderMode::Wireframe => {
+                let rgb = fill.primary_rgb();
                 out.extend_from_slice(b"<path fill=\"none\" stroke=\"");
                 // Boost dark colors slightly in wireframe mode so everything glows visibly
                 let boosted = Rgb::new(
@@ -417,7 +489,10 @@ pub fn assemble_svg(
             }
             RenderMode::CelOutline => {
                 out.extend_from_slice(b"<path fill=\"");
-                push_hex_rgb(out, *rgb);
+                match fill {
+                    LayerFill::Solid(rgb) => push_hex_rgb(out, rgb),
+                    LayerFill::Linear(_) => push_grad_ref(out, c_idx),
+                }
                 out.extend_from_slice(
                     b"\" stroke=\"#11131a\" stroke-width=\"1.15\" stroke-linejoin=\"round\" fill-rule=\"evenodd\" d=\"",
                 );

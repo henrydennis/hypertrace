@@ -365,10 +365,10 @@
       <div class="sec-title">Vector Engine Tuning</div>
 
       <div class="chip-grid">
-        <button class="chip" onclick="applyDetail(640, 10, 1.2, 8, 1, 0)">Fast 360p</button>
-        <button class="chip active" onclick="applyDetail(960, 14, 1.0, 8, 1, 0)">Crisp HD</button>
-        <button class="chip" onclick="applyDetail(1280, 24, 0.7, 4, 1, 1)">Ultra HD</button>
-        <button class="chip" onclick="applyDetail(960, 64, 0.35, 1, 0, 1)">90%+ Fidelity</button>
+        <button class="chip" onclick="applyDetail(640, 10, 1.2, 8, 1, 0, false)">Fast 360p</button>
+        <button class="chip active" onclick="applyDetail(960, 14, 1.0, 8, 1, 0, false)">Crisp HD</button>
+        <button class="chip" onclick="applyDetail(960, 24, 0.5, 1, 0, 1, true)">Gradient HD</button>
+        <button class="chip" onclick="applyDetail(960, 64, 0.35, 1, 0, 1, true)">90%+ Fidelity</button>
       </div>
 
       <div class="control">
@@ -412,6 +412,7 @@
       </div>
 
       <div class="toggles">
+        <label class="toggle"><input type="checkbox" id="cGradients" onchange="pushCfg()"> Gradients</label>
         <label class="toggle"><input type="checkbox" id="cDespeckle" checked onchange="pushCfg()"> Despeckle</label>
         <label class="toggle"><input type="checkbox" id="cTemporal" checked onchange="pushCfg()"> Anti-Flicker</label>
         <label class="toggle"><input type="checkbox" id="cMirror" checked onchange="pushCfg()"> Mirror</label>
@@ -608,7 +609,7 @@ function setCurve(v) {
   pushCfg();
 }
 
-function applyDetail(w, colors, eps, area, blur, curveMode) {
+function applyDetail(w, colors, eps, area, blur, curveMode, useGradients) {
   document.getElementById('rWidth').value = w;
   document.getElementById('rColors').value = colors;
   document.getElementById('rEps').value = eps;
@@ -617,6 +618,9 @@ function applyDetail(w, colors, eps, area, blur, curveMode) {
   if (typeof curveMode === 'number') {
     state.curve = curveMode;
     document.querySelectorAll('[data-curve]').forEach(el => el.classList.toggle('active', +el.dataset.curve === curveMode));
+  }
+  if (typeof useGradients === 'boolean') {
+    document.getElementById('cGradients').checked = useGradients;
   }
   pushCfg();
 }
@@ -633,6 +637,7 @@ function pushCfg() {
   const despeckle = document.getElementById('cDespeckle').checked ? 1 : 0;
   const temporal = document.getElementById('cTemporal').checked ? 1 : 0;
   const mirror = document.getElementById('cMirror').checked ? 1 : 0;
+  const gradients = document.getElementById('cGradients').checked ? 1 : 0;
 
   document.getElementById('vWidth').textContent = width + ' px';
   document.getElementById('vColors').textContent = colors;
@@ -643,7 +648,7 @@ function pushCfg() {
   document.getElementById('vCorner').textContent = corner + '°';
   document.getElementById('vEdge').textContent = edge;
 
-  wsSend(`cfg:width=${width}&colors=${colors}&eps=${eps}&smooth=${smooth}&blur=${blur}&min_area=${area}&corner=${corner}&edge=${edge}&despeckle=${despeckle}&temporal=${temporal}&mirror=${mirror}&style=${state.style}&render=${state.render}&curve=${state.curve}`);
+  wsSend(`cfg:width=${width}&colors=${colors}&eps=${eps}&smooth=${smooth}&blur=${blur}&min_area=${area}&corner=${corner}&edge=${edge}&despeckle=${despeckle}&temporal=${temporal}&mirror=${mirror}&gradients=${gradients}&style=${state.style}&render=${state.render}&curve=${state.curve}`);
 }
 
 function togglePause() {
@@ -813,30 +818,29 @@ function drawSparkline() {
   ctx.stroke();
 }
 
-function flushCanvasLayer(renderMode, r, g, b, hasPath) {
+function flushCanvasLayer(renderMode, fillStyle, r, g, b, hasPath) {
   if (!hasPath) return;
   if (renderMode === 2) {
     vecCtx.strokeStyle = `rgb(${Math.max(55,r)},${Math.max(70,g)},${Math.max(95,b)})`;
     vecCtx.lineWidth = 1.1;
     vecCtx.stroke();
   } else if (renderMode === 3) {
-    vecCtx.fillStyle = `rgb(${r},${g},${b})`;
+    vecCtx.fillStyle = fillStyle;
     vecCtx.fill('evenodd');
     vecCtx.strokeStyle = '#11131a';
     vecCtx.lineWidth = 1.15;
     vecCtx.stroke();
   } else if (renderMode === 1) {
-    vecCtx.fillStyle = `rgb(${r},${g},${b})`;
+    vecCtx.fillStyle = fillStyle;
     vecCtx.fill('evenodd');
   } else {
     // Smooth Fill (Seam-Free): adaptive bevel stroke scaled with simplify_eps seals 100% of AA cracks without bloating 1px details!
-    const col = `rgb(${r},${g},${b})`;
     const epsVal = parseFloat(document.getElementById('rEps').value) || 1.0;
-    vecCtx.strokeStyle = col;
+    vecCtx.strokeStyle = fillStyle;
     vecCtx.lineWidth = Math.max(0.55, Math.min(1.4, epsVal * 0.9 + 0.25));
     vecCtx.lineJoin = 'bevel';
     vecCtx.stroke();
-    vecCtx.fillStyle = col;
+    vecCtx.fillStyle = fillStyle;
     vecCtx.fill('evenodd');
   }
 }
@@ -862,7 +866,7 @@ function renderBinCanvas(buf) {
   vecCtx.lineCap = 'round';
 
   let i = 49, len = buf.byteLength;
-  let cr = 0, cg = 0, cb = 0, hasPath = false;
+  let cr = 0, cg = 0, cb = 0, curFill = '#000', hasPath = false;
   vecCtx.beginPath();
 
   while (i < len) {
@@ -889,16 +893,43 @@ function renderBinCanvas(buf) {
     } else if (op === 0x05) {
       vecCtx.closePath();
     } else if (op === 0x10) {
-      flushCanvasLayer(renderMode, cr, cg, cb, hasPath);
+      flushCanvasLayer(renderMode, curFill, cr, cg, cb, hasPath);
       vecCtx.beginPath();
       hasPath = false;
       cr = u8[i]; cg = u8[i + 1]; cb = u8[i + 2];
+      curFill = `rgb(${cr},${cg},${cb})`;
       i += 3;
+    } else if (op === 0x11) {
+      flushCanvasLayer(renderMode, curFill, cr, cg, cb, hasPath);
+      vecCtx.beginPath();
+      hasPath = false;
+      cr = u8[i]; cg = u8[i + 1]; cb = u8[i + 2];
+      const r1 = u8[i + 3], g1 = u8[i + 4], b1 = u8[i + 5];
+      const x1 = dv.getFloat32(i + 6, true), y1 = dv.getFloat32(i + 10, true);
+      const x2 = dv.getFloat32(i + 14, true), y2 = dv.getFloat32(i + 18, true);
+      const grad = vecCtx.createLinearGradient(x1, y1, x2, y2);
+      grad.addColorStop(0, `rgb(${cr},${cg},${cb})`);
+      grad.addColorStop(1, `rgb(${r1},${g1},${b1})`);
+      curFill = grad;
+      i += 22;
+    } else if (op === 0x12) {
+      if (renderMode !== 2) {
+        const r0 = u8[i], g0 = u8[i + 1], b0 = u8[i + 2];
+        const r1 = u8[i + 3], g1 = u8[i + 4], b1 = u8[i + 5];
+        const x1 = dv.getFloat32(i + 6, true), y1 = dv.getFloat32(i + 10, true);
+        const x2 = dv.getFloat32(i + 14, true), y2 = dv.getFloat32(i + 18, true);
+        const bgGrad = vecCtx.createLinearGradient(x1, y1, x2, y2);
+        bgGrad.addColorStop(0, `rgb(${r0},${g0},${b0})`);
+        bgGrad.addColorStop(1, `rgb(${r1},${g1},${b1})`);
+        vecCtx.fillStyle = bgGrad;
+        vecCtx.fillRect(0, 0, w, h);
+      }
+      i += 22;
     } else {
       break;
     }
   }
-  flushCanvasLayer(renderMode, cr, cg, cb, hasPath);
+  flushCanvasLayer(renderMode, curFill, cr, cg, cb, hasPath);
 }
 
 function updateHudFromPacket(buf, payloadBytes, modeLabel) {
@@ -1048,6 +1079,7 @@ fetch('/api/info').then(r => r.json()).then(info => {
     document.getElementById('cDespeckle').checked = c.despeckle;
     document.getElementById('cTemporal').checked = c.temporal;
     document.getElementById('cMirror').checked = c.mirror;
+    document.getElementById('cGradients').checked = !!c.gradients;
     state.style = c.style; state.render = c.render; state.curve = c.curve;
     document.querySelectorAll('[data-style]').forEach(el => el.classList.toggle('active', +el.dataset.style === c.style));
     document.querySelectorAll('[data-render]').forEach(el => el.classList.toggle('active', +el.dataset.render === c.render));

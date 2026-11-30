@@ -10,6 +10,7 @@ use std::time::Instant;
 use crate::contour::{trace_color_contours, ParallelContourWorkspace, Pt16};
 use crate::curve::{fit_contour, CurveMode, CurveScratch, PathCmd};
 use crate::fused::{run_mega_fused_pipeline, FusedWorkspace};
+use crate::gradient::{GradientWorkspace, LayerFill, LinearGradient};
 use crate::palette::{ColorStyle, PaletteEngine, Rgb, MAX_COLORS};
 use crate::pool::FastPool;
 use crate::simd::{
@@ -120,6 +121,21 @@ fn push_bin_cmd(buf: &mut Vec<u8>, cmd: PathCmd) {
     }
 }
 
+#[inline(always)]
+fn push_grad_payload(buf: &mut Vec<u8>, opcode: u8, g: LinearGradient) {
+    buf.push(opcode);
+    buf.push(g.c0.r);
+    buf.push(g.c0.g);
+    buf.push(g.c0.b);
+    buf.push(g.c1.r);
+    buf.push(g.c1.g);
+    buf.push(g.c1.b);
+    buf.extend_from_slice(&g.x1.to_ne_bytes());
+    buf.extend_from_slice(&g.y1.to_ne_bytes());
+    buf.extend_from_slice(&g.x2.to_ne_bytes());
+    buf.extend_from_slice(&g.y2.to_ne_bytes());
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct TracerConfig {
     /// Target working width (default 640 -> exact 2x NEON downsample from 1280x720 webcam!).
@@ -150,6 +166,8 @@ pub struct TracerConfig {
     pub temporal_smooth: bool,
     /// Horizontal mirror (selfie mode).
     pub mirror: bool,
+    /// Fit per-layer SVG `<linearGradient>` / GPU linear gradients via parallel OLS (< 25µs!).
+    pub gradients: bool,
 }
 
 impl Default for TracerConfig {
@@ -169,6 +187,7 @@ impl Default for TracerConfig {
             edge_threshold: 78,
             temporal_smooth: true,
             mirror: true,
+            gradients: false,
         }
     }
 }
@@ -196,6 +215,7 @@ pub struct TracerEngine {
     palette: PaletteEngine,
     fused_ws: FusedWorkspace,
     contour_ws: ParallelContourWorkspace,
+    grad_ws: GradientWorkspace,
 
     // Legacy fallback buffers (only allocated if InkSketch or blur_passes >= 2 is used!)
     rgba_a: Vec<u8>,
@@ -237,6 +257,7 @@ impl TracerEngine {
             palette: PaletteEngine::new(),
             fused_ws: FusedWorkspace::new(),
             contour_ws: ParallelContourWorkspace::new(),
+            grad_ws: GradientWorkspace::new(),
             rgba_a: Vec::new(),
             rgba_b: Vec::new(),
             rgba_tmp: Vec::new(),
@@ -267,6 +288,7 @@ impl TracerEngine {
 
     pub fn reset_temporal(&mut self) {
         self.palette.reset_temporal();
+        self.grad_ws.reset_temporal();
         self.prev_dominant_color = usize::MAX;
     }
 
@@ -704,6 +726,27 @@ impl TracerEngine {
             }
         });
 
+        // Optional parallel OLS linear gradient fit (~10–25µs across any resolution!)
+        if cfg.gradients && cfg.render_mode != RenderMode::Wireframe {
+            self.grad_ws.fit_gradients_parallel(
+                src,
+                src_w,
+                src_h,
+                src_stride,
+                fmt,
+                active_labels,
+                target_w,
+                target_h,
+                cfg.mirror,
+                &self.palette.colors,
+                cfg.color_style,
+                cfg.temporal_smooth,
+                &self.pool,
+            );
+        } else {
+            self.grad_ws.set_solid(&self.palette.colors);
+        }
+
         // Adaptive seam-seal stroke width: crisp 0.55px at fine eps (0.3) so 1px text/leaves never bloat,
         // up to 1.35px at coarse eps (>= 1.2) so simplified Bezier seams stay 100% crack-free!
         let seam_stroke_w = (cfg.simplify_eps * 0.9 + 0.25).clamp(0.55, 1.35);
@@ -713,7 +756,7 @@ impl TracerEngine {
                 &mut self.svg_buf,
                 target_w,
                 target_h,
-                &self.palette.colors,
+                &self.grad_ws.fills,
                 dominant_color,
                 &self.color_paths,
                 cfg.render_mode,
@@ -726,15 +769,23 @@ impl TracerEngine {
             self.last_cmd_frame.trace_w = target_w;
             self.last_cmd_frame.trace_h = target_h;
             self.last_cmd_frame.bg_rgb = self
-                .palette
-                .colors
+                .grad_ws
+                .fills
                 .get(dominant_color)
-                .copied()
+                .map(|f| f.primary_rgb())
                 .unwrap_or(Rgb::new(0, 0, 0));
             self.last_cmd_frame.render_mode = cfg.render_mode;
             self.last_cmd_frame.seam_stroke_w = seam_stroke_w;
             self.last_cmd_frame.cmds.clear();
-            for (c_idx, rgb) in self.palette.colors.iter().enumerate() {
+
+            // If dominant background layer has a fitted linear gradient, emit BackgroundGradient (0x12)
+            if cfg.render_mode != RenderMode::Wireframe {
+                if let Some(&LayerFill::Linear(bg_g)) = self.grad_ws.fills.get(dominant_color) {
+                    push_grad_payload(&mut self.last_cmd_frame.cmds, 0x12, bg_g);
+                }
+            }
+
+            for (c_idx, &fill) in self.grad_ws.fills.iter().enumerate() {
                 if skip_dominant && c_idx == dominant_color && cfg.render_mode != RenderMode::Wireframe {
                     continue;
                 }
@@ -742,10 +793,17 @@ impl TracerEngine {
                 if cb.is_empty() {
                     continue;
                 }
-                self.last_cmd_frame.cmds.push(0x10); // BeginLayer
-                self.last_cmd_frame.cmds.push(rgb.r);
-                self.last_cmd_frame.cmds.push(rgb.g);
-                self.last_cmd_frame.cmds.push(rgb.b);
+                match fill {
+                    LayerFill::Solid(rgb) => {
+                        self.last_cmd_frame.cmds.push(0x10); // BeginLayer (solid)
+                        self.last_cmd_frame.cmds.push(rgb.r);
+                        self.last_cmd_frame.cmds.push(rgb.g);
+                        self.last_cmd_frame.cmds.push(rgb.b);
+                    }
+                    LayerFill::Linear(g) => {
+                        push_grad_payload(&mut self.last_cmd_frame.cmds, 0x11, g); // BeginGradientLayer
+                    }
+                }
                 self.last_cmd_frame.cmds.extend_from_slice(cb);
             }
             self.last_cmd_frame.cmds.push(0xFF); // EndFrame

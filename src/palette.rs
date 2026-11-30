@@ -539,83 +539,104 @@ fn median_cut_variance(bins: &mut [HistBin], k: usize, out_centroids: &mut [[f32
     }
 }
 
+fn style_ramp(style: ColorStyle) -> &'static [Rgb] {
+    const POP: &[Rgb] = &[
+        Rgb::new(18, 16, 36),
+        Rgb::new(230, 35, 95),
+        Rgb::new(255, 130, 20),
+        Rgb::new(255, 225, 30),
+        Rgb::new(30, 215, 205),
+        Rgb::new(252, 250, 245),
+    ];
+    const CYBER: &[Rgb] = &[
+        Rgb::new(10, 8, 28),
+        Rgb::new(42, 16, 84),
+        Rgb::new(145, 24, 155),
+        Rgb::new(255, 42, 133),
+        Rgb::new(0, 224, 255),
+        Rgb::new(235, 252, 255),
+    ];
+    const BLUEPRINT: &[Rgb] = &[
+        Rgb::new(8, 26, 68),
+        Rgb::new(16, 54, 128),
+        Rgb::new(34, 98, 186),
+        Rgb::new(98, 168, 232),
+        Rgb::new(190, 228, 255),
+        Rgb::new(245, 252, 255),
+    ];
+    const INK: &[Rgb] = &[
+        Rgb::new(248, 246, 240),
+        Rgb::new(18, 18, 22),
+        Rgb::new(92, 92, 102),
+    ];
+    const DUOTONE: &[Rgb] = &[
+        Rgb::new(15, 12, 41),
+        Rgb::new(86, 43, 138),
+        Rgb::new(212, 74, 132),
+        Rgb::new(255, 178, 102),
+        Rgb::new(255, 244, 214),
+    ];
+    const THERMAL: &[Rgb] = &[
+        Rgb::new(12, 8, 42),
+        Rgb::new(78, 18, 123),
+        Rgb::new(182, 42, 108),
+        Rgb::new(244, 118, 36),
+        Rgb::new(252, 210, 42),
+        Rgb::new(255, 255, 230),
+    ];
+    const GAMEBOY: &[Rgb] = &[
+        Rgb::new(15, 56, 15),
+        Rgb::new(48, 98, 48),
+        Rgb::new(139, 172, 15),
+        Rgb::new(155, 188, 15),
+    ];
+    const NATURAL: &[Rgb] = &[Rgb::new(0, 0, 0), Rgb::new(255, 255, 255)];
+
+    match style {
+        ColorStyle::PopArt => POP,
+        ColorStyle::Cyberpunk => CYBER,
+        ColorStyle::Blueprint => BLUEPRINT,
+        ColorStyle::InkSketch => INK,
+        ColorStyle::Duotone => DUOTONE,
+        ColorStyle::Thermal => THERMAL,
+        ColorStyle::GameBoy => GAMEBOY,
+        ColorStyle::Natural => NATURAL,
+    }
+}
+
+/// Samples a continuous color along a stylized palette ramp at normalized luminance `t ∈ [0.0, 1.0]`.
+#[inline]
+pub fn sample_style_luma(style: ColorStyle, t_norm: f32) -> Rgb {
+    let ramp = style_ramp(style);
+    let n = ramp.len();
+    let t = t_norm.clamp(0.0, 1.0) * (n - 1) as f32;
+    let lo = (t.floor() as usize).min(n - 1);
+    let hi = (lo + 1).min(n - 1);
+    let f = t - lo as f32;
+    let a = ramp[lo];
+    let b = ramp[hi];
+    Rgb::new(
+        (a.r as f32 + (b.r as f32 - a.r as f32) * f).round() as u8,
+        (a.g as f32 + (b.g as f32 - a.g as f32) * f).round() as u8,
+        (a.b as f32 + (b.b as f32 - a.b as f32) * f).round() as u8,
+    )
+}
+
 fn preset_palette(style: ColorStyle, k: usize) -> Vec<Rgb> {
-    let ramp: &[Rgb] = match style {
-        ColorStyle::PopArt => &[
-            Rgb::new(18, 16, 36),
-            Rgb::new(230, 35, 95),
-            Rgb::new(255, 130, 20),
-            Rgb::new(255, 225, 30),
-            Rgb::new(30, 215, 205),
-            Rgb::new(252, 250, 245),
-        ],
-        ColorStyle::Cyberpunk => &[
-            Rgb::new(10, 8, 28),
-            Rgb::new(42, 16, 84),
-            Rgb::new(145, 24, 155),
-            Rgb::new(255, 42, 133),
-            Rgb::new(0, 224, 255),
-            Rgb::new(235, 252, 255),
-        ],
-        ColorStyle::Blueprint => &[
-            Rgb::new(8, 26, 68),
-            Rgb::new(16, 54, 128),
-            Rgb::new(34, 98, 186),
-            Rgb::new(98, 168, 232),
-            Rgb::new(190, 228, 255),
-            Rgb::new(245, 252, 255),
-        ],
-        ColorStyle::InkSketch => &[
-            Rgb::new(248, 246, 240),
-            Rgb::new(18, 18, 22),
-            Rgb::new(92, 92, 102),
-        ],
-        ColorStyle::Duotone => &[
-            Rgb::new(15, 12, 41),
-            Rgb::new(86, 43, 138),
-            Rgb::new(212, 74, 132),
-            Rgb::new(255, 178, 102),
-            Rgb::new(255, 244, 214),
-        ],
-        ColorStyle::Thermal => &[
-            Rgb::new(12, 8, 42),
-            Rgb::new(78, 18, 123),
-            Rgb::new(182, 42, 108),
-            Rgb::new(244, 118, 36),
-            Rgb::new(252, 210, 42),
-            Rgb::new(255, 255, 230),
-        ],
-        ColorStyle::GameBoy => &[
-            Rgb::new(15, 56, 15),
-            Rgb::new(48, 98, 48),
-            Rgb::new(139, 172, 15),
-            Rgb::new(155, 188, 15),
-        ],
-        ColorStyle::Natural => &[Rgb::new(0, 0, 0), Rgb::new(255, 255, 255)],
-    };
+    let ramp = style_ramp(style);
 
     if style == ColorStyle::InkSketch {
         return ramp.to_vec();
     }
 
     let mut out = Vec::with_capacity(k);
-    let n = ramp.len();
     for i in 0..k {
         let t = if k <= 1 {
             0.0
         } else {
-            (i as f32) * ((n - 1) as f32) / ((k - 1) as f32)
+            (i as f32) / ((k - 1) as f32)
         };
-        let lo = (t.floor() as usize).min(n - 1);
-        let hi = (lo + 1).min(n - 1);
-        let f = t - lo as f32;
-        let a = ramp[lo];
-        let b = ramp[hi];
-        out.push(Rgb::new(
-            (a.r as f32 + (b.r as f32 - a.r as f32) * f) as u8,
-            (a.g as f32 + (b.g as f32 - a.g as f32) * f) as u8,
-            (a.b as f32 + (b.b as f32 - a.b as f32) * f) as u8,
-        ));
+        out.push(sample_style_luma(style, t));
     }
     out
 }

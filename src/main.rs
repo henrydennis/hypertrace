@@ -3,6 +3,7 @@ mod camera;
 mod contour;
 mod curve;
 mod fused;
+mod gradient;
 mod image_io;
 mod mpeg;
 mod palette;
@@ -67,7 +68,7 @@ MODES:
   --devices                      List available macOS AVFoundation cameras
 
 STREAM, BATCH & VIDEO OPTIONS:
-  --preset <NAME>                sqip | logo | photo | fidelity | ink | plotter (auto-tunes trace settings)
+  --preset <NAME>                sqip | logo | photo | fidelity | gradient | ink | plotter (auto-tunes trace settings)
   --manifest <FILE.json>         Write JSON manifest of batch results (paths, sizes, timings)
   --data-uri                     Include RFC-ready data:image/svg+xml URIs in --manifest (auto on sqip)
   --out-width <PX>               Vector-upscaled output video width for --stream/--video (e.g. 1280, 1920, 3840)
@@ -86,6 +87,8 @@ ENGINE & SERVER OPTIONS:
   --blur <0..3>                  NEON 3x3 binomial denoise passes (default: 1)
   --despeckle <0|1>              Isolated 1px speckle filter (default: 1)
   --smooth <0..3>                Clamped staircase smoothing passes (default: 1)
+  --gradients                    Enable true SVG <linearGradient> / GPU linear vector gradients (< 25µs!)
+  --no-gradients                 Disable vector gradients (solid fills)
   --style <NAME>                 natural | pop | cyber | blueprint | ink | duotone | thermal | gameboy
   --curve <NAME>                 quad | cubic | poly (default: quad)
   --render <NAME>                smooth | pure | wireframe | cel (default: smooth)
@@ -308,6 +311,33 @@ fn run_benchmark(num_threads: usize) {
         st_stress.palette_us,
         st_stress.quantize_us,
         st_stress.curve_svg_us
+    );
+
+    // Benchmark 1080p Vector Gradients speed (<linearGradient> OLS fitting overhead!)
+    let (gw, gh) = (1920usize, 1080usize);
+    let mut grad_frame = vec![0u8; gw * gh * 4];
+    render_demo_frame(&mut grad_frame, gw, gh, 1.35);
+    let mut gcfg = cfg;
+    gcfg.target_width = gw;
+    gcfg.gradients = true;
+    eng_nt.reset_temporal();
+    for _ in 0..5 {
+        let _ = eng_nt.trace_frame(&grad_frame, gw, gh, gw * 4, PixelFormat::Rgba, &gcfg);
+    }
+    let mut tg = Vec::new();
+    let mut st_g = tracer::TraceStats::default();
+    for _ in 0..30 {
+        let s = Instant::now();
+        st_g = eng_nt.trace_frame(&grad_frame, gw, gh, gw * 4, PixelFormat::Rgba, &gcfg);
+        tg.push(s.elapsed().as_micros() as u32);
+    }
+    tg.sort_unstable();
+    let med_g = tg[tg.len() / 2].max(1);
+    println!(
+        "  1920×1080 Vector Gradients (<linearGradient>): {} µs ({:.0} fps, {:.1} KB SVG)",
+        med_g,
+        1_000_000.0 / med_g as f64,
+        st_g.svg_bytes as f64 / 1024.0
     );
 
     // Save a sample 640x360 traced SVG to verify output quality
@@ -561,6 +591,7 @@ fn main() {
     let mut blur_explicit = false;
     let mut despeckle_explicit = false;
     let mut smooth_explicit = false;
+    let mut gradients_explicit = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -574,6 +605,14 @@ fn main() {
             "--devices" => do_devices = true,
             "--no-open" => auto_open = false,
             "--data-uri" => include_data_uri = true,
+            "--gradients" | "--gradient" => {
+                cfg.gradients = true;
+                gradients_explicit = true;
+            }
+            "--no-gradients" => {
+                cfg.gradients = false;
+                gradients_explicit = true;
+            }
             "--input" if i + 1 < args.len() => {
                 i += 1;
                 stream_input = Some(args[i].clone());
@@ -650,7 +689,7 @@ fn main() {
                         }
                     }
                     None => {
-                        eprintln!("Unknown preset '{}'. Valid: sqip, logo, photo, fidelity, ink, plotter", args[i]);
+                        eprintln!("Unknown preset '{}'. Valid: sqip, logo, photo, fidelity, gradient, ink, plotter", args[i]);
                         std::process::exit(1);
                     }
                 }
@@ -749,6 +788,9 @@ fn main() {
         }
         if smooth_explicit {
             cfg.smooth_passes = saved.smooth_passes;
+        }
+        if gradients_explicit {
+            cfg.gradients = saved.gradients;
         }
     }
 
