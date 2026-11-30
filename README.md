@@ -1,0 +1,141 @@
+# ⚡ HYPERTRACE
+
+**Zero-dependency real-time Webcam, MPEG-TS Stream, Video & Batch Image → Vector (SVG) Tracer in Rust + ARM64 NEON SIMD.**
+
+[![CI](https://github.com/henrydennis/hypertrace/actions/workflows/ci.yml/badge.svg)](https://github.com/henrydennis/hypertrace/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-38bdf8.svg)](LICENSE)
+[![Dependencies: Zero](https://img.shields.io/badge/Rust%20Dependencies-0-34d399.svg)](Cargo.toml)
+
+![HyperTrace Live HD Original vs Bezier Vector Comparison](docs/showcase.jpg)
+*Live `1280×720` public HLS stream traced to pure 18-color smooth Bezier vectors in **1.25 ms** (`800 fps` trace speed) and upscaled cleanly via hardware vector rendering.*
+
+---
+
+## Highlights
+
+- **Sub-Millisecond Full-Color Vectorization**: Traces `320×180` in **44 µs** (`22,727 fps`), `1280×720` in **130 µs** (`7,692 fps`), `1920×1080` in **242 µs** (`4,132 fps`), and **4K UHD (`3840×2160`) in 812 µs (`1,232 fps` · 10.22 Gigapixels/sec)** on Apple M5 Pro.
+- **Zero External Rust Crates**: Pure Rust `std` + hand-tuned ARM64 NEON SIMD (with portable scalar fallback for Linux/x86_64) + native macOS `AVFoundation`, `ImageIO`, and `CoreGraphics` bridges. Compiles from scratch in ~3.5 seconds.
+- **Live GPU-Accelerated Vector Studio & OBS Hub**: Single-producer multi-subscriber server streaming binary vector frames at 60 FPS with credit/ack backpressure, live stream audio (`/audio.mp3`), zero-chrome OBS Browser Source (`/obs`), live H.264 MPEG-TS (`/stream.ts`), SSE (`/events`), and on-demand SVG snapshots (`/frame.svg`).
+- **True Video Stream-In → Vector → MPEG-TS / H.264 / RTMP / MP4 Stream-Out**: Pipe any camera, RTSP, HLS, UDP, stdin MPEG-TS, or video file into hardware-accelerated Apple VideoToolbox H.264/HEVC video upscaled to 1080p/4K with infinite vector sharpness.
+- **8,000+ Images/Sec Batch Vectorizer**: Worker-per-core directory processor with built-in presets (`sqip`, `logo`, `photo`, `ink`, `plotter`) and Next.js/Vite-ready JSON manifests with inline `data:image/svg+xml` URIs.
+
+---
+
+## Benchmarks (Apple M5 Pro · ARM64 NEON · 16 Threads)
+
+Reproduce on your machine with `RUSTFLAGS="-C target-cpu=native" cargo run --release -- --bench`:
+
+| Workload / Mode | Median Latency / Throughput | Engine Peak FPS | Throughput / Output |
+|---|---:|---:|---|
+| **320 × 180** (10-color Bezier SVG) | **44 µs** | **22,727 fps** | 1.31 Gpx/s · 5.7 KB SVG |
+| **640 × 360** (10-color Bezier SVG) | **65 µs** | **15,385 fps** | 3.54 Gpx/s · 8.4 KB SVG |
+| **1280 × 720** (HD 720p) | **130 µs** | **7,692 fps** | 7.09 Gpx/s · 12.1 KB SVG |
+| **1920 × 1080** (Full HD 1080p) | **242 µs** | **4,132 fps** | 8.57 Gpx/s · 16.2 KB SVG |
+| **3840 × 2160** (4K UHD) | **812 µs** | **1,232 fps** | **10.22 Gpx/s** · 25.6 KB SVG |
+| **640 × 360 Heavy Noise** *(1,213 paths, 8,843 nodes)* | **371 µs** | **2,695 fps** | 91.5 KB SVG |
+| **Live MacBook Pro Camera** *(1280×720 → 640×360)* | **366 µs best / 589 µs med** | **2,732 fps** | 607 paths · 35.8 KB SVG |
+| **MPEG-TS In → 1080p Vector MPEG-TS Out** | **94.4 fps end-to-end** | **H.264 VideoToolbox** | `1920×1080` `video/mp2t` |
+| **Stdin → Stdout MPEG-TS Pipe** (`--stream - -`) | **152.1 fps end-to-end** | **H.264 VideoToolbox** | `960×540` `video/mp2t` |
+| **Batch Directory** (`--batch --preset sqip`) | **8,182 images/sec** | — | 200 imgs in `24 ms` + JSON manifest |
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    A["Input<br/>AVFoundation 1080p / HLS / RTSP / File"] --> B["Direct-Sample Palette<br/>384px k-means++ + EMA (~2 µs)"]
+    A --> C["Mega-Fused Planar NEON L1 Strip Engine<br/>Decode + 2x Box + Mirror + 3x3 Blur +<br/>32px Dual-Chain Quantize + Despeckle + Seeds"]
+    B --> C
+    C --> D["Parallel Per-Color LPT Workers<br/>Zero-Mul Crack Follower + Border-Pinned Smooth +<br/>Zero-Sqrt RDP + Corner-Aware Bezier (Q/C/L)"]
+    D --> E["Zero-Alloc Fixed-Point SVG<br/>(/frame.svg, /events, --batch)"]
+    D --> F["Binary Vector Opcodes (0x04)<br/>60fps GPU Canvas Studio & OBS"]
+    D --> G["CoreGraphics Vector Rasterizer<br/>-> VideoToolbox H.264/HEVC MPEG-TS"]
+```
+
+Key algorithmic optimizations:
+1. **Mega-Fused Planar L1 Ring Buffers** ([`src/fused.rs`](src/fused.rs)): Keeps ~24 KB/thread of planar `R/G/B` and label rows hot in L1d cache, collapsing 5 full-frame passes into 1 dynamic strip-stolen pass across heterogeneous P+E cores.
+2. **Zero-LUT 32-Pixel Dual-Chain NEON Quantizer**: Preloads centroid broadcast registers once per worker and interleaves two 16-pixel `vabdq_u8 + vhaddq_u8 + vcltq_u8 + vminq_u8 + vbslq_u8` chains to saturate 4-wide NEON pipes.
+3. **Zero-`memset` Generation-Stamped Topological Contour Extraction** ([`src/contour.rs`](src/contour.rs)): Single-byte `AtomicU8` visited table cleared only once every 254 frames; tracks only vertical-UP crack edges so outer loops and exact holes (`fill-rule="evenodd"`) are extracted once with zero hierarchy tree and zero multiplications per step.
+4. **Border-Pinned Seam-Free Curve Fitting** ([`src/curve.rs`](src/curve.rs), [`src/svg.rs`](src/svg.rs)): Reversal-invariant `[0.25, 0.5, 0.25]` staircase elimination, zero-`sqrt` corner detection, outer-frame edge pinning, dominant-color hysteresis, and raw-pointer 2-digit decimal LUT half-pixel SVG emission.
+
+---
+
+## Installation
+
+Requires Rust 1.75+ (and `ffmpeg` in `PATH` for `--stream`, `--video`, `--input`, `/stream.ts`, and `/audio.mp3`).
+
+```bash
+git clone https://github.com/henrydennis/hypertrace.git
+cd hypertrace
+RUSTFLAGS="-C target-cpu=native" cargo build --release
+```
+
+---
+
+## Quick Start
+
+### 1. Live Webcam Vector Studio & OBS Hub
+```bash
+# Launch live webcam studio (auto-opens http://127.0.0.1:8765)
+./target/release/hypertrace
+
+# Or pull any live public HLS/RTSP/UDP webcam or MP4 directly into Studio (with live audio!)
+./target/release/hypertrace \
+  --input "https://5ed325193d4e1.streamlock.net:444/LiveTV/KTVHD/playlist.m3u8" \
+  --width 960 --colors 14
+
+# Built-in 60fps demo scene (no camera required)
+./target/release/hypertrace --demo
+```
+
+**Live Endpoints** (all fed from one shared zero-copy producer):
+- `http://127.0.0.1:8765/` — Interactive Studio UI (60fps GPU Canvas, 20× zoom/pan, presets, live audio toggle, `.svg` & `.webm` export)
+- `http://127.0.0.1:8765/obs` — Zero-chrome OBS / VJ Browser Source (append `?bg=transparent` for transparent overlays)
+- `http://127.0.0.1:8765/stream.ts` — Live Hardware-Encoded **MPEG-TS H.264** (`video/mp2t`) stream for VLC, `ffplay`, or OBS Media Source (`?w=1920&h=1080&fps=30&bitrate=8M`)
+- `http://127.0.0.1:8765/frame.svg` — Latest live traced SVG snapshot (`image/svg+xml`)
+- `http://127.0.0.1:8765/events` — Server-Sent Events (`text/event-stream`) live SVG feed
+- `http://127.0.0.1:8765/audio.mp3` — Live audio passthrough for `--input` streams
+
+### 2. Video Stream-In → Vector → MPEG-TS / RTMP / MP4 Stream-Out (`--stream`)
+```bash
+# Live Webcam -> UDP MPEG-TS stream (open udp://@:1234 in VLC or OBS)
+./target/release/hypertrace --stream camera "udp://127.0.0.1:1234?pkt_size=1316" --out-width 1280 --style cyber
+
+# Any HLS / RTSP / MP4 / TS stream -> Vector-upscaled 1080p MPEG-TS or MP4
+./target/release/hypertrace --stream input.ts out_1080p.ts --width 640 --out-width 1920 --fps 30
+./target/release/hypertrace --stream input.mp4 rotoscoped_1080p.mp4 --width 960 --out-width 1920 --style pop
+
+# Unix Stdin -> Stdout MPEG-TS pipeline
+cat input.ts | ./target/release/hypertrace --stream - - --width 640 --out-width 1280 | ffplay -
+
+# Live RTMP broadcast (Twitch / YouTube / Nginx-RTMP)
+./target/release/hypertrace --stream camera rtmp://live.example.com/app/stream_key --out-width 1920 --bitrate 6M
+```
+
+### 3. High-Speed Batch Image & Video Pipelines (`--batch`, `--video`, `--trace`)
+```bash
+# Batch vectorize a folder into tiny SQIP placeholders + manifest.json (with data:image/svg+xml URIs)
+./target/release/hypertrace --batch ./photos ./out_svgs --preset sqip --manifest ./manifest.json
+
+# Built-in presets: sqip | logo | photo | ink | plotter
+./target/release/hypertrace --batch ./icons ./svg_icons --preset logo
+./target/release/hypertrace --batch ./sketches ./plotter_svgs --preset plotter
+
+# Convert video to standalone interactive HTML5 Vector Video, zero-JS CSS-animated .svg, or .svg sequence
+./target/release/hypertrace --video clip.mp4 player.html --width 640 --fps 24
+./target/release/hypertrace --video clip.mp4 loop.svg --width 480 --fps 15 --max-frames 60
+./target/release/hypertrace --video clip.mp4 ./svg_frames/ --width 640 --fps 24
+
+# Trace a single image (PNG, JPEG, HEIC, WebP, TIFF, PPM)
+./target/release/hypertrace --trace photo.jpg output.svg --colors 16 --eps 0.8
+
+# Run official benchmark (320p -> 4K UHD + Heavy Noise Stress)
+./target/release/hypertrace --bench
+```
+
+---
+
+## License
+
+MIT © [Henry Dennis](LICENSE)

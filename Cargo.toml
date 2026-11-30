@@ -1,0 +1,19 @@
+[package]
+name = "hypertrace"
+version = "0.1.0"
+edition = "2021"
+authors = ["Henry Dennis <github@henrydennis.co.uk>"]
+description = "Ultra-fast zero-dependency real-time Webcam, MPEG-TS Stream, Video & Batch Image → Vector (SVG) tracer in Rust + ARM64 NEON SIMD"
+license = "MIT"
+repository = "https://github.com/henrydennis/hypertrace"
+homepage = "https://github.com/henrydennis/hypertrace"
+readme = "README.md"
+keywords = ["svg", "vector", "tracer", "simd", "webcam"]
+categories = ["multimedia::images", "multimedia::video", "graphics", "command-line-utilities"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = false

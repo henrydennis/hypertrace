@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>HYPERTRACE — OBS / VJ Browser Source (GPU 60fps)</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100vw; height: 100vh; overflow: hidden;
+    background: transparent;
+  }
+  canvas {
+    width: 100vw; height: 100vh;
+    object-fit: contain; display: block;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+const params = new URLSearchParams(location.search);
+const transparentBg = params.get('bg') === 'transparent';
+const cvs = document.getElementById('c');
+const ctx = cvs.getContext('2d', { alpha: transparentBg });
+let pending = null;
+
+function flushLayer(renderMode, r, g, b, hasPath) {
+  if (!hasPath) return;
+  if (renderMode === 2) {
+    ctx.strokeStyle = `rgb(${Math.max(55,r)},${Math.max(70,g)},${Math.max(95,b)})`;
+    ctx.lineWidth = 1.1;
+    ctx.stroke();
+  } else if (renderMode === 3) {
+    ctx.fillStyle = `rgb(${r},${g},${b})`;
+    ctx.fill('evenodd');
+    ctx.strokeStyle = '#11131a';
+    ctx.lineWidth = 1.15;
+    ctx.stroke();
+  } else if (renderMode === 1) {
+    ctx.fillStyle = `rgb(${r},${g},${b})`;
+    ctx.fill('evenodd');
+  } else {
+    const col = `rgb(${r},${g},${b})`;
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 1.65;
+    ctx.lineJoin = 'bevel';
+    ctx.stroke();
+    ctx.fillStyle = col;
+    ctx.fill('evenodd');
+  }
+}
+
+function drawBinFrame(buf) {
+  const dv = new DataView(buf);
+  const u8 = new Uint8Array(buf);
+  const w = dv.getUint32(1, true);
+  const h = dv.getUint32(5, true);
+  const bgR = u8[45], bgG = u8[46], bgB = u8[47], renderMode = u8[48];
+
+  const dpr = w >= 960 ? 1 : Math.min(window.devicePixelRatio || 1, 1.5);
+  const cw = Math.round(w * dpr), ch = Math.round(h * dpr);
+  if (cvs.width !== cw || cvs.height !== ch) { cvs.width = cw; cvs.height = ch; }
+
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  if (transparentBg) {
+    ctx.clearRect(0, 0, w, h);
+  } else {
+    ctx.fillStyle = renderMode === 2 ? '#07090f' : `rgb(${bgR},${bgG},${bgB})`;
+    ctx.fillRect(0, 0, w, h);
+  }
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+
+  let i = 49, len = buf.byteLength;
+  let cr = 0, cg = 0, cb = 0, hasPath = false;
+  ctx.beginPath();
+
+  while (i < len) {
+    const op = u8[i++];
+    if (op === 0x01) {
+      ctx.moveTo(dv.getFloat32(i, true), dv.getFloat32(i + 4, true));
+      i += 8; hasPath = true;
+    } else if (op === 0x02) {
+      ctx.lineTo(dv.getFloat32(i, true), dv.getFloat32(i + 4, true));
+      i += 8;
+    } else if (op === 0x03) {
+      ctx.quadraticCurveTo(
+        dv.getFloat32(i, true), dv.getFloat32(i + 4, true),
+        dv.getFloat32(i + 8, true), dv.getFloat32(i + 12, true)
+      );
+      i += 16;
+    } else if (op === 0x04) {
+      ctx.bezierCurveTo(
+        dv.getFloat32(i, true), dv.getFloat32(i + 4, true),
+        dv.getFloat32(i + 8, true), dv.getFloat32(i + 12, true),
+        dv.getFloat32(i + 16, true), dv.getFloat32(i + 20, true)
+      );
+      i += 24;
+    } else if (op === 0x05) {
+      ctx.closePath();
+    } else if (op === 0x10) {
+      flushLayer(renderMode, cr, cg, cb, hasPath);
+      ctx.beginPath();
+      hasPath = false;
+      cr = u8[i]; cg = u8[i + 1]; cb = u8[i + 2];
+      i += 3;
+    } else {
+      break;
+    }
+  }
+  flushLayer(renderMode, cr, cg, cb, hasPath);
+}
+
+let wsRef = null;
+function tick() {
+  if (pending) {
+    const buf = pending;
+    pending = null;
+    drawBinFrame(buf);
+    if (wsRef && wsRef.readyState === WebSocket.OPEN) wsRef.send('ack');
+  }
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+
+function connect() {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const ws = new WebSocket(`${proto}//${location.host}/ws?fmt=bin`);
+  wsRef = ws;
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => ws.send('ack');
+  ws.onmessage = (ev) => {
+    if (typeof ev.data === 'string' || ev.data.byteLength < 50) return;
+    if (new Uint8Array(ev.data, 0, 1)[0] === 0x04) pending = ev.data;
+  };
+  ws.onclose = () => setTimeout(connect, 800);
+}
+connect();
+</script>
+</body>
+</html>

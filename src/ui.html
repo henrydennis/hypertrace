@@ -1,0 +1,1063 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>HYPERTRACE — World's Fastest Real-Time Webcam → SVG Tracer</title>
+<style>
+  :root {
+    --bg: #080a10;
+    --panel: #0f131d;
+    --panel2: #151b29;
+    --border: rgba(255,255,255,0.08);
+    --text: #eef2ff;
+    --muted: #8b95b0;
+    --accent: #38bdf8;
+    --accent2: #a855f7;
+    --green: #34d399;
+    --amber: #fbbf24;
+    --pink: #f43f5e;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    height: 100%; width: 100%; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .app {
+    display: grid;
+    grid-template-columns: 1fr 330px;
+    grid-template-rows: 54px 1fr;
+    height: 100vh;
+  }
+  header {
+    grid-column: 1 / -1;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 18px;
+    background: linear-gradient(180deg, #111625 0%, #0b0e17 100%);
+    border-bottom: 1px solid var(--border);
+    gap: 14px;
+  }
+  .brand {
+    display: flex; align-items: center; gap: 10px;
+    font-weight: 800; letter-spacing: 0.08em; font-size: 14px;
+  }
+  .brand-badge {
+    width: 26px; height: 26px; border-radius: 7px;
+    background: linear-gradient(135deg, var(--accent), var(--accent2));
+    display: grid; place-items: center; font-size: 14px;
+    box-shadow: 0 0 16px rgba(56, 189, 248, 0.35);
+  }
+  .pill-tag {
+    font-size: 10px; font-weight: 700; letter-spacing: 0.06em;
+    padding: 3px 8px; border-radius: 999px;
+    background: rgba(56, 189, 248, 0.14); color: var(--accent);
+    border: 1px solid rgba(56, 189, 248, 0.25);
+  }
+  .source-bar { display: flex; gap: 6px; align-items: center; }
+  .btn {
+    background: var(--panel2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 8px;
+    padding: 6px 11px; font-size: 12px; font-weight: 600;
+    cursor: pointer; transition: all 0.12s ease;
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .btn:hover { background: #1e273b; border-color: rgba(255,255,255,0.18); }
+  .btn.active {
+    background: linear-gradient(135deg, rgba(56,189,248,0.24), rgba(168,85,247,0.24));
+    border-color: var(--accent); color: #fff;
+    box-shadow: 0 0 12px rgba(56,189,248,0.18);
+  }
+  .btn.primary {
+    background: linear-gradient(135deg, #0ea5e9, #7c3aed);
+    border: none; color: #fff;
+  }
+  .btn.primary:hover { filter: brightness(1.1); }
+  .actions { display: flex; gap: 7px; align-items: center; }
+
+  /* Main SVG Viewport */
+  .stage-wrap {
+    position: relative; overflow: hidden;
+    background:
+      radial-gradient(circle at 50% 50%, #121829 0%, #07090f 75%);
+    display: flex; align-items: center; justify-content: center;
+    user-select: none; cursor: grab;
+  }
+  .stage-wrap:active { cursor: grabbing; }
+  .stage-wrap.dragover::after {
+    content: "Drop PNG / JPEG / WebP to Trace Instantly";
+    position: absolute; inset: 16px;
+    border: 2px dashed var(--accent); border-radius: 16px;
+    background: rgba(8, 10, 16, 0.85);
+    display: grid; place-items: center;
+    font-size: 20px; font-weight: 700; color: var(--accent);
+    z-index: 40;
+  }
+  #svgStage {
+    transform-origin: center center;
+    width: 92%; height: 88%;
+    display: flex; align-items: center; justify-content: center;
+    will-change: transform;
+  }
+  #svgStage svg, #svgStage canvas {
+    width: 100%; height: 100%;
+    max-width: 100%; max-height: 100%;
+    object-fit: contain;
+    border-radius: 12px;
+    box-shadow: 0 24px 70px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255,255,255,0.08);
+  }
+
+  /* Floating Telemetry HUD */
+  .hud-top {
+    position: absolute; top: 14px; left: 16px; right: 16px;
+    display: flex; justify-content: space-between; align-items: flex-start;
+    pointer-events: none; z-index: 10;
+  }
+  .metric-strip {
+    display: flex; gap: 8px; flex-wrap: wrap;
+    background: rgba(10, 14, 24, 0.78);
+    backdrop-filter: blur(12px);
+    border: 1px solid var(--border); border-radius: 12px;
+    padding: 8px 12px; pointer-events: auto;
+  }
+  .metric { display: flex; flex-direction: column; min-width: 72px; }
+  .metric-val {
+    font-size: 16px; font-weight: 800; font-variant-numeric: tabular-nums;
+    letter-spacing: -0.02em;
+  }
+  .metric-val.speed { color: var(--green); }
+  .metric-val.fps { color: var(--accent); }
+  .metric-lbl { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+
+  .hud-bottom {
+    position: absolute; bottom: 14px; left: 16px; right: 16px;
+    display: flex; justify-content: space-between; align-items: flex-end;
+    pointer-events: none; z-index: 10; gap: 12px;
+  }
+  .pipeline-card {
+    background: rgba(10, 14, 24, 0.82); backdrop-filter: blur(12px);
+    border: 1px solid var(--border); border-radius: 12px;
+    padding: 9px 12px; width: 420px; max-width: 65%; pointer-events: auto;
+  }
+  .pipe-title {
+    display: flex; justify-content: space-between; font-size: 10px;
+    color: var(--muted); margin-bottom: 6px; text-transform: uppercase; letter-spacing: 0.06em;
+  }
+  .pipe-bar {
+    height: 8px; border-radius: 99px; overflow: hidden; display: flex;
+    background: rgba(255,255,255,0.06); margin-bottom: 6px;
+  }
+  .pipe-seg { height: 100%; transition: width 0.08s linear; }
+  .pipe-legend {
+    display: flex; gap: 10px; flex-wrap: wrap; font-size: 10px;
+    color: var(--muted); font-variant-numeric: tabular-nums;
+  }
+  .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 4px; }
+
+  .zoom-pill {
+    background: rgba(10, 14, 24, 0.82); backdrop-filter: blur(12px);
+    border: 1px solid var(--border); border-radius: 10px;
+    padding: 6px 10px; font-size: 11px; color: var(--muted);
+    pointer-events: auto; display: flex; align-items: center; gap: 8px;
+  }
+  .status-banner {
+    position: absolute; top: 76px; left: 50%; transform: translateX(-50%);
+    background: rgba(244, 63, 94, 0.16); border: 1px solid rgba(244, 63, 94, 0.45);
+    color: #fecdd3; padding: 8px 14px; border-radius: 10px; font-size: 12px;
+    backdrop-filter: blur(10px); z-index: 20; display: none; max-width: 560px; text-align: center;
+  }
+
+  /* Sidebar Controls */
+  aside {
+    background: var(--panel);
+    border-left: 1px solid var(--border);
+    padding: 14px; overflow-y: auto;
+    display: flex; flex-direction: column; gap: 14px;
+  }
+  .section {
+    background: rgba(255,255,255,0.02);
+    border: 1px solid var(--border); border-radius: 12px; padding: 11px;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .sec-title {
+    font-size: 10px; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.09em; color: var(--muted);
+  }
+  .chip-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; }
+  .chip-grid.three { grid-template-columns: repeat(3, 1fr); }
+  .chip {
+    background: var(--panel2); border: 1px solid var(--border);
+    color: var(--muted); border-radius: 7px; padding: 6px 6px;
+    font-size: 11px; font-weight: 600; cursor: pointer; text-align: center;
+    transition: all 0.1s;
+  }
+  .chip:hover { color: var(--text); border-color: rgba(255,255,255,0.2); }
+  .chip.active {
+    background: rgba(56, 189, 248, 0.18);
+    border-color: var(--accent); color: #fff;
+  }
+  .control { display: flex; flex-direction: column; gap: 4px; }
+  .control-head {
+    display: flex; justify-content: space-between; font-size: 11px;
+  }
+  .control-head span:first-child { color: #cbd5e1; }
+  .control-head span:last-child { color: var(--accent); font-weight: 700; font-variant-numeric: tabular-nums; }
+  input[type="range"] {
+    width: 100%; accent-color: var(--accent); cursor: pointer; height: 4px;
+  }
+  .toggles { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .toggle {
+    display: flex; align-items: center; gap: 6px; font-size: 11px;
+    background: var(--panel2); border: 1px solid var(--border);
+    padding: 6px 8px; border-radius: 7px; cursor: pointer;
+  }
+  select {
+    width: 100%; background: var(--panel2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 7px;
+    padding: 6px 8px; font-size: 12px; outline: none;
+  }
+  canvas#spark { width: 100%; height: 42px; display: block; border-radius: 6px; background: rgba(0,0,0,0.25); }
+  video#hiddenVideo, canvas#hiddenCanvas { display: none; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">
+      <div class="brand-badge">⚡</div>
+      <span>HYPERTRACE</span>
+      <span class="pill-tag" id="hwBadge">RUST · NEON SIMD</span>
+    </div>
+
+    <div class="source-bar">
+      <button class="btn active" id="srcNative" onclick="switchSource('native')">📷 Native Cam</button>
+      <button class="btn" id="srcBrowser" onclick="switchSource('browser')">🌐 Browser Cam</button>
+      <button class="btn" id="srcDemo" onclick="switchSource('demo')">✨ Live Demo</button>
+      <button class="btn" onclick="document.getElementById('fileInput').click()">🖼 Trace Image</button>
+      <input type="file" id="fileInput" accept="image/*" style="display:none" onchange="handleFilePick(this.files[0])">
+    </div>
+
+    <div class="actions">
+      <button class="btn" id="audioBtn" onclick="toggleAudio()" style="display:none" title="Toggle live stream audio">🔇 Sound</button>
+      <button class="btn active" id="gpuBtn" onclick="toggleGpuMode()" title="GPU Canvas2D (60fps) vs Live <svg> DOM">⚡ GPU</button>
+      <button class="btn" id="recBtn" onclick="toggleRecord()">⏺ Record</button>
+      <button class="btn" onclick="copyMpegUrl()" title="Copy live MPEG-TS H.264 stream URL for VLC / ffplay / OBS Media Source">📡 MPEG-TS</button>
+      <button class="btn" onclick="copyObsUrl()" title="Copy clean OBS Browser Source URL">🎥 OBS</button>
+      <button class="btn" id="pauseBtn" onclick="togglePause()">⏸ Freeze</button>
+      <button class="btn" onclick="copySvg()">📋 Copy</button>
+      <button class="btn primary" onclick="downloadSvg()">⬇ .svg</button>
+    </div>
+  </header>
+
+  <main class="stage-wrap" id="stageWrap">
+    <div class="hud-top">
+      <div class="metric-strip">
+        <div class="metric">
+          <span class="metric-val speed" id="mTime">—</span>
+          <span class="metric-lbl">Trace Time</span>
+        </div>
+        <div class="metric">
+          <span class="metric-val fps" id="mMaxFps">—</span>
+          <span class="metric-lbl">Engine Max FPS</span>
+        </div>
+        <div class="metric">
+          <span class="metric-val" id="mLiveFps">—</span>
+          <span class="metric-lbl">Live FPS</span>
+        </div>
+        <div class="metric">
+          <span class="metric-val" id="mPaths">—</span>
+          <span class="metric-lbl">Contours</span>
+        </div>
+        <div class="metric">
+          <span class="metric-val" id="mNodes">—</span>
+          <span class="metric-lbl">Nodes</span>
+        </div>
+        <div class="metric">
+          <span class="metric-val" id="mSize">—</span>
+          <span class="metric-lbl">SVG Size</span>
+        </div>
+        <div class="metric">
+          <span class="metric-val" id="mRatio">—</span>
+          <span class="metric-lbl">vs Raw RGB</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="status-banner" id="statusBanner"></div>
+
+    <div id="svgStage">
+      <canvas id="vecCanvas"></canvas>
+      <div id="svgDomWrap" style="display:none;width:100%;height:100%;align-items:center;justify-content:center;"></div>
+    </div>
+
+    <div class="hud-bottom">
+      <div class="pipeline-card">
+        <div class="pipe-title">
+          <span>Pipeline Microsecond Breakdown</span>
+          <span id="resBadge">—</span>
+        </div>
+        <div class="pipe-bar">
+          <div class="pipe-seg" id="segPre" style="background:#38bdf8;width:20%"></div>
+          <div class="pipe-seg" id="segPal" style="background:#a855f7;width:15%"></div>
+          <div class="pipe-seg" id="segQnt" style="background:#34d399;width:20%"></div>
+          <div class="pipe-seg" id="segCnt" style="background:#fbbf24;width:25%"></div>
+          <div class="pipe-seg" id="segSvg" style="background:#f43f5e;width:20%"></div>
+        </div>
+        <div class="pipe-legend">
+          <span><i class="dot" style="background:#38bdf8"></i>Prep <b id="lPre">0</b>µs</span>
+          <span><i class="dot" style="background:#a855f7"></i>Pal <b id="lPal">0</b>µs</span>
+          <span><i class="dot" style="background:#34d399"></i>Quant <b id="lQnt">0</b>µs</span>
+          <span><i class="dot" style="background:#fbbf24"></i>Contour <b id="lCnt">0</b>µs</span>
+          <span><i class="dot" style="background:#f43f5e"></i>Curve+SVG <b id="lSvg">0</b>µs</span>
+        </div>
+      </div>
+
+      <div class="zoom-pill">
+        <span>Scroll to Zoom · Drag to Pan</span>
+        <b id="zoomVal" style="color:var(--text)">100%</b>
+        <button class="btn" style="padding:3px 8px;font-size:11px" onclick="resetZoom()">Reset</button>
+      </div>
+    </div>
+  </main>
+
+  <aside>
+    <div class="section">
+      <div class="sec-title">Latency History (µs)</div>
+      <canvas id="spark" width="300" height="42"></canvas>
+    </div>
+
+    <div class="section" id="deviceSection" style="display:none">
+      <div class="sec-title">macOS AVFoundation Camera</div>
+      <select id="deviceSelect" onchange="wsSend('device:' + this.value)"></select>
+    </div>
+
+    <div class="section">
+      <div class="sec-title">Color Palette Style</div>
+      <div class="chip-grid">
+        <button class="chip active" data-style="0" onclick="setStyle(0)">Natural</button>
+        <button class="chip" data-style="1" onclick="setStyle(1)">Pop Art</button>
+        <button class="chip" data-style="2" onclick="setStyle(2)">Cyberpunk</button>
+        <button class="chip" data-style="3" onclick="setStyle(3)">Blueprint</button>
+        <button class="chip" data-style="4" onclick="setStyle(4)">Ink Sketch</button>
+        <button class="chip" data-style="5" onclick="setStyle(5)">Duotone</button>
+        <button class="chip" data-style="6" onclick="setStyle(6)">Thermal</button>
+        <button class="chip" data-style="7" onclick="setStyle(7)">Game Boy</button>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="sec-title">Render & Curve Mode</div>
+      <div class="chip-grid">
+        <button class="chip active" data-render="0" onclick="setRender(0)">Smooth Fill</button>
+        <button class="chip" data-render="2" onclick="setRender(2)">Wireframe</button>
+        <button class="chip" data-render="3" onclick="setRender(3)">Comic Cel</button>
+        <button class="chip" data-render="1" onclick="setRender(1)">Pure Fill</button>
+      </div>
+      <div class="chip-grid three">
+        <button class="chip active" data-curve="0" onclick="setCurve(0)">Quad Q</button>
+        <button class="chip" data-curve="1" onclick="setCurve(1)">Cubic C</button>
+        <button class="chip" data-curve="2" onclick="setCurve(2)">Low-Poly</button>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="sec-title">Vector Engine Tuning</div>
+
+      <div class="chip-grid three">
+        <button class="chip" onclick="applyDetail(640, 10, 1.2, 8, 1)">Fast 360p</button>
+        <button class="chip active" onclick="applyDetail(960, 14, 1.0, 8, 1)">Crisp HD</button>
+        <button class="chip" onclick="applyDetail(1280, 20, 0.8, 6, 1)">Ultra HD</button>
+      </div>
+
+      <div class="control">
+        <div class="control-head"><span>Trace Width</span><span id="vWidth">960 px</span></div>
+        <input type="range" id="rWidth" min="160" max="1920" step="32" value="960" oninput="pushCfg()">
+      </div>
+
+      <div class="control">
+        <div class="control-head"><span>Color Layers</span><span id="vColors">14</span></div>
+        <input type="range" id="rColors" min="2" max="32" step="1" value="14" oninput="pushCfg()">
+      </div>
+
+      <div class="control">
+        <div class="control-head"><span>Simplify Tolerance (RDP)</span><span id="vEps">0.9 px</span></div>
+        <input type="range" id="rEps" min="0.1" max="4.5" step="0.1" value="0.9" oninput="pushCfg()">
+      </div>
+
+      <div class="control">
+        <div class="control-head"><span>Curve Smoothing</span><span id="vSmooth">1 pass</span></div>
+        <input type="range" id="rSmooth" min="0" max="3" step="1" value="1" oninput="pushCfg()">
+      </div>
+
+      <div class="control">
+        <div class="control-head"><span>NEON Denoise Blur</span><span id="vBlur">1 pass</span></div>
+        <input type="range" id="rBlur" min="0" max="3" step="1" value="1" oninput="pushCfg()">
+      </div>
+
+      <div class="control">
+        <div class="control-head"><span>Min Speckle Area</span><span id="vArea">4 px²</span></div>
+        <input type="range" id="rArea" min="1" max="64" step="1" value="4" oninput="pushCfg()">
+      </div>
+
+      <div class="control">
+        <div class="control-head"><span>Sharp Corner Angle</span><span id="vCorner">115°</span></div>
+        <input type="range" id="rCorner" min="60" max="165" step="5" value="115" oninput="pushCfg()">
+      </div>
+
+      <div class="control" id="edgeCtrl" style="display:none">
+        <div class="control-head"><span>Sobel Ink Threshold</span><span id="vEdge">78</span></div>
+        <input type="range" id="rEdge" min="25" max="190" step="5" value="78" oninput="pushCfg()">
+      </div>
+
+      <div class="toggles">
+        <label class="toggle"><input type="checkbox" id="cDespeckle" checked onchange="pushCfg()"> Despeckle</label>
+        <label class="toggle"><input type="checkbox" id="cTemporal" checked onchange="pushCfg()"> Anti-Flicker</label>
+        <label class="toggle"><input type="checkbox" id="cMirror" checked onchange="pushCfg()"> Mirror</label>
+      </div>
+    </div>
+  </aside>
+</div>
+
+<video id="hiddenVideo" autoplay playsinline muted></video>
+<canvas id="hiddenCanvas"></canvas>
+<audio id="liveAudio" preload="none"></audio>
+
+<script>
+const decoder = new TextDecoder('utf-8');
+let ws = null;
+let lastSvgText = '';
+let paused = false;
+let recording = false;
+let recordedFrames = [];
+let mediaRecorder = null;
+let recChunks = [];
+let recStartMs = 0;
+let gpuMode = true;
+let audioOn = false;
+let pendingBinBuf = null;
+let pendingSvgBuf = null;
+let state = { style: 0, render: 0, curve: 0 };
+let liveFrameTimes = [];
+let latencyHistory = [];
+let browserStream = null;
+let browserRaf = null;
+let browserInFlight = false;
+
+const vecCanvas = document.getElementById('vecCanvas');
+const vecCtx = vecCanvas.getContext('2d', { alpha: false });
+const svgDomWrap = document.getElementById('svgDomWrap');
+
+// Zoom & Pan state
+let zoom = 1.0, panX = 0, panY = 0, dragging = false, dragStartX = 0, dragStartY = 0;
+const stageWrap = document.getElementById('stageWrap');
+const svgStage = document.getElementById('svgStage');
+
+function applyTransform() {
+  svgStage.style.transform = `translate(${panX}px, ${panY}px) scale(${zoom})`;
+  document.getElementById('zoomVal').textContent = Math.round(zoom * 100) + '%';
+}
+function resetZoom() { zoom = 1; panX = 0; panY = 0; applyTransform(); }
+
+stageWrap.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const factor = e.deltaY < 0 ? 1.15 : 0.87;
+  zoom = Math.min(20, Math.max(0.4, zoom * factor));
+  applyTransform();
+}, { passive: false });
+
+stageWrap.addEventListener('mousedown', (e) => {
+  if (e.target.closest('button') || e.target.closest('.metric-strip') || e.target.closest('.pipeline-card')) return;
+  dragging = true;
+  dragStartX = e.clientX - panX;
+  dragStartY = e.clientY - panY;
+});
+window.addEventListener('mousemove', (e) => {
+  if (!dragging) return;
+  panX = e.clientX - dragStartX;
+  panY = e.clientY - dragStartY;
+  applyTransform();
+});
+window.addEventListener('mouseup', () => dragging = false);
+
+// Drag-and-drop image tracing
+stageWrap.addEventListener('dragover', (e) => { e.preventDefault(); stageWrap.classList.add('dragover'); });
+stageWrap.addEventListener('dragleave', () => stageWrap.classList.remove('dragover'));
+stageWrap.addEventListener('drop', (e) => {
+  e.preventDefault();
+  stageWrap.classList.remove('dragover');
+  if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+    handleFilePick(e.dataTransfer.files[0]);
+  }
+});
+
+async function handleFilePick(file) {
+  if (!file) return;
+  stopBrowserCam();
+  const bmp = await createImageBitmap(file);
+  const maxDim = 2560;
+  let w = bmp.width, h = bmp.height;
+  if (w > maxDim) { h = Math.round(h * maxDim / w); w = maxDim; }
+  const cvs = document.getElementById('hiddenCanvas');
+  cvs.width = w; cvs.height = h;
+  const ctx = cvs.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(bmp, 0, 0, w, h);
+  const img = ctx.getImageData(0, 0, w, h);
+  sendRawFrame(0x03, w, h, img.data);
+  setActiveSourceBtn(null);
+  showBanner('');
+}
+
+function sendRawFrame(kind, w, h, rgbaUint8Clamped) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  const buf = new ArrayBuffer(9 + rgbaUint8Clamped.byteLength);
+  const dv = new DataView(buf);
+  dv.setUint8(0, kind);
+  dv.setUint32(1, w, true);
+  dv.setUint32(5, h, true);
+  new Uint8Array(buf, 9).set(rgbaUint8Clamped);
+  ws.send(buf);
+}
+
+function showBanner(msg) {
+  const el = document.getElementById('statusBanner');
+  if (!msg) { el.style.display = 'none'; return; }
+  el.textContent = msg;
+  el.style.display = 'block';
+}
+
+function setActiveSourceBtn(id) {
+  ['srcNative', 'srcBrowser', 'srcDemo'].forEach(k => {
+    document.getElementById(k).classList.toggle('active', k === id);
+  });
+}
+
+async function switchSource(src) {
+  showBanner('');
+  if (src === 'browser') {
+    setActiveSourceBtn('srcBrowser');
+    wsSend('source:browser');
+    await startBrowserCam();
+  } else {
+    stopBrowserCam();
+    setActiveSourceBtn(src === 'native' ? 'srcNative' : 'srcDemo');
+    wsSend('source:' + src);
+  }
+}
+
+async function startBrowserCam() {
+  stopBrowserCam();
+  try {
+    browserStream = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 60 } },
+      audio: false
+    });
+    const video = document.getElementById('hiddenVideo');
+    video.srcObject = browserStream;
+    await video.play();
+    const cvs = document.getElementById('hiddenCanvas');
+    const ctx = cvs.getContext('2d', { willReadFrequently: true });
+
+    const pump = () => {
+      if (!browserStream) return;
+      if (!paused && !browserInFlight && video.readyState >= 2 && ws && ws.readyState === WebSocket.OPEN) {
+        const w = Math.min(video.videoWidth || 640, parseInt(document.getElementById('rWidth').value, 10));
+        const h = Math.max(48, Math.round((video.videoHeight || 360) * w / (video.videoWidth || 640)) & ~1);
+        if (cvs.width !== w || cvs.height !== h) { cvs.width = w; cvs.height = h; }
+        ctx.drawImage(video, 0, 0, w, h);
+        const data = ctx.getImageData(0, 0, w, h).data;
+        browserInFlight = true;
+        sendRawFrame(0x02, w, h, data);
+      }
+      browserRaf = requestAnimationFrame(pump);
+    };
+    browserRaf = requestAnimationFrame(pump);
+  } catch (err) {
+    showBanner('Browser webcam error: ' + err.message);
+  }
+}
+
+function stopBrowserCam() {
+  if (browserRaf) { cancelAnimationFrame(browserRaf); browserRaf = null; }
+  if (browserStream) {
+    browserStream.getTracks().forEach(t => t.stop());
+    browserStream = null;
+  }
+  browserInFlight = false;
+}
+
+function wsSend(msg) {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(msg);
+}
+
+function setStyle(v) {
+  state.style = v;
+  document.querySelectorAll('[data-style]').forEach(el => el.classList.toggle('active', +el.dataset.style === v));
+  document.getElementById('edgeCtrl').style.display = v === 4 ? 'flex' : 'none';
+  pushCfg();
+}
+function setRender(v) {
+  state.render = v;
+  document.querySelectorAll('[data-render]').forEach(el => el.classList.toggle('active', +el.dataset.render === v));
+  pushCfg();
+}
+function setCurve(v) {
+  state.curve = v;
+  document.querySelectorAll('[data-curve]').forEach(el => el.classList.toggle('active', +el.dataset.curve === v));
+  pushCfg();
+}
+
+function applyDetail(w, colors, eps, area, blur) {
+  document.getElementById('rWidth').value = w;
+  document.getElementById('rColors').value = colors;
+  document.getElementById('rEps').value = eps;
+  document.getElementById('rArea').value = area;
+  document.getElementById('rBlur').value = blur;
+  pushCfg();
+}
+
+function pushCfg() {
+  const width = document.getElementById('rWidth').value;
+  const colors = document.getElementById('rColors').value;
+  const eps = document.getElementById('rEps').value;
+  const smooth = document.getElementById('rSmooth').value;
+  const blur = document.getElementById('rBlur').value;
+  const area = document.getElementById('rArea').value;
+  const corner = document.getElementById('rCorner').value;
+  const edge = document.getElementById('rEdge').value;
+  const despeckle = document.getElementById('cDespeckle').checked ? 1 : 0;
+  const temporal = document.getElementById('cTemporal').checked ? 1 : 0;
+  const mirror = document.getElementById('cMirror').checked ? 1 : 0;
+
+  document.getElementById('vWidth').textContent = width + ' px';
+  document.getElementById('vColors').textContent = colors;
+  document.getElementById('vEps').textContent = (+eps).toFixed(1) + ' px';
+  document.getElementById('vSmooth').textContent = smooth + ' pass' + (smooth == 1 ? '' : 'es');
+  document.getElementById('vBlur').textContent = blur + ' pass' + (blur == 1 ? '' : 'es');
+  document.getElementById('vArea').textContent = area + ' px²';
+  document.getElementById('vCorner').textContent = corner + '°';
+  document.getElementById('vEdge').textContent = edge;
+
+  wsSend(`cfg:width=${width}&colors=${colors}&eps=${eps}&smooth=${smooth}&blur=${blur}&min_area=${area}&corner=${corner}&edge=${edge}&despeckle=${despeckle}&temporal=${temporal}&mirror=${mirror}&style=${state.style}&render=${state.render}&curve=${state.curve}`);
+}
+
+function togglePause() {
+  paused = !paused;
+  wsSend('pause:' + (paused ? '1' : '0'));
+  document.getElementById('pauseBtn').textContent = paused ? '▶ Resume' : '⏸ Freeze';
+  document.getElementById('pauseBtn').classList.toggle('active', paused);
+}
+
+async function fetchCurrentSvg() {
+  if (!gpuMode && lastSvgText) return lastSvgText;
+  const r = await fetch('/frame.svg', { cache: 'no-store' });
+  return await r.text();
+}
+
+async function downloadSvg() {
+  const svgText = await fetchCurrentSvg();
+  if (!svgText) return;
+  const blob = new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `hypertrace-${Date.now()}.svg`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+async function copySvg() {
+  const svgText = await fetchCurrentSvg();
+  if (!svgText) return;
+  await navigator.clipboard.writeText(svgText);
+  showBanner('Copied raw SVG markup (' + (svgText.length / 1024).toFixed(1) + ' KB) to clipboard!');
+  setTimeout(() => showBanner(''), 2000);
+}
+
+function toggleGpuMode() {
+  gpuMode = !gpuMode;
+  const btn = document.getElementById('gpuBtn');
+  btn.textContent = gpuMode ? '⚡ GPU' : '📄 SVG DOM';
+  btn.classList.toggle('active', gpuMode);
+  vecCanvas.style.display = gpuMode ? 'block' : 'none';
+  svgDomWrap.style.display = gpuMode ? 'none' : 'flex';
+  wsSend('wsfmt:' + (gpuMode ? 'bin' : 'svg'));
+}
+
+function toggleAudio() {
+  const el = document.getElementById('liveAudio');
+  const btn = document.getElementById('audioBtn');
+  audioOn = !audioOn;
+  if (audioOn) {
+    el.src = '/audio.mp3?t=' + Date.now();
+    el.play().catch(err => {
+      showBanner('Audio playback error: ' + err.message);
+      audioOn = false;
+      btn.textContent = '🔇 Sound';
+      btn.classList.remove('active');
+    });
+    btn.textContent = '🔊 Sound';
+    btn.classList.add('active');
+  } else {
+    el.pause();
+    el.removeAttribute('src');
+    el.load();
+    btn.textContent = '🔇 Sound';
+    btn.classList.remove('active');
+  }
+}
+
+async function copyObsUrl() {
+  const obsUrl = `${location.origin}/obs`;
+  await navigator.clipboard.writeText(obsUrl);
+  showBanner(`Copied OBS Browser Source URL: ${obsUrl}  (append ?bg=transparent for overlay!)`);
+  setTimeout(() => showBanner(''), 3200);
+}
+
+async function copyMpegUrl() {
+  const tsUrl = `${location.origin}/stream.ts`;
+  await navigator.clipboard.writeText(tsUrl);
+  showBanner(`Copied Live MPEG-TS (H.264 VideoToolbox) URL: ${tsUrl}  — open in VLC, ffplay, or OBS Media Source!`);
+  setTimeout(() => showBanner(''), 3500);
+}
+
+function toggleRecord() {
+  const btn = document.getElementById('recBtn');
+  if (!recording) {
+    recording = true;
+    recStartMs = performance.now();
+    btn.style.borderColor = '#f43f5e';
+    btn.style.color = '#fda4af';
+    if (gpuMode && vecCanvas.captureStream) {
+      recChunks = [];
+      const stream = vecCanvas.captureStream(30);
+      mediaRecorder = new MediaRecorder(stream, { mimeType: 'video/webm' });
+      mediaRecorder.ondataavailable = e => { if (e.data.size > 0) recChunks.push(e.data); };
+      mediaRecorder.onstop = () => {
+        const blob = new Blob(recChunks, { type: 'video/webm' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = `hypertrace-clip-${Date.now()}.webm`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+        showBanner(`Saved 60fps GPU Vector Clip (${(blob.size/1024).toFixed(0)} KB .webm)!`);
+        setTimeout(() => showBanner(''), 3000);
+      };
+      mediaRecorder.start(250);
+      btn.textContent = '⏹ Stop Rec';
+    } else {
+      recordedFrames = [];
+      btn.textContent = '⏹ Stop (0f)';
+    }
+  } else {
+    recording = false;
+    btn.textContent = '⏺ Record';
+    btn.style.borderColor = '';
+    btn.style.color = '';
+    if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+      mediaRecorder.stop();
+      mediaRecorder = null;
+    } else if (recordedFrames.length > 0) {
+      const elapsedSec = Math.max(0.1, (performance.now() - recStartMs) / 1000);
+      const fps = Math.max(5, Math.min(60, Math.round(recordedFrames.length / elapsedSec)));
+      exportVectorClipHtml(recordedFrames, fps);
+    }
+  }
+}
+
+function exportVectorClipHtml(frames, fps) {
+  const payload = JSON.stringify(frames);
+  const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>HyperTrace Vector Clip (${frames.length} frames)</title>
+<style>body{margin:0;background:#080a10;color:#eef2ff;font-family:system-ui,sans-serif;display:flex;flex-direction:column;height:100vh}
+#v{flex:1;display:flex;align-items:center;justify-content:center;overflow:hidden;padding:16px}#v svg{max-width:100%;max-height:100%;border-radius:10px}
+.bar{display:flex;gap:12px;align-items:center;padding:10px 16px;background:#101522;border-top:1px solid rgba(255,255,255,.08)}
+button{background:#1c2538;color:#fff;border:1px solid rgba(255,255,255,.15);border-radius:6px;padding:6px 12px;cursor:pointer}
+input[type=range]{flex:1;accent-color:#38bdf8}</style></head><body>
+<div id="v"></div><div class="bar"><button id="p">⏸</button><input id="s" type="range" min="0" max="${frames.length - 1}" value="0">
+<span id="info">1 / ${frames.length} @ ${fps}fps</span><button id="dl">⬇ Frame .svg</button></div>
+<script>const F=${payload};let i=0,play=true,fps=${fps};const v=document.getElementById('v'),s=document.getElementById('s'),info=document.getElementById('info');
+function show(idx){i=(idx+F.length)%F.length;v.innerHTML=F[i];s.value=i;info.textContent=(i+1)+' / '+F.length+' @ '+fps+'fps';}
+document.getElementById('p').onclick=()=>{play=!play;document.getElementById('p').textContent=play?'⏸':'▶';};
+s.oninput=()=>{play=false;document.getElementById('p').textContent='▶';show(+s.value);};
+document.getElementById('dl').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([F[i]],{type:'image/svg+xml'}));a.download='frame-'+i+'.svg';a.click();};
+show(0);setInterval(()=>{if(play)show(i+1);},1000/fps);<\/script></body></html>`;
+  const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `hypertrace-clip-${frames.length}f.html`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+  showBanner(`Exported standalone ${frames.length}-frame interactive Vector Video (${(html.length/1024).toFixed(0)} KB)!`);
+  setTimeout(() => showBanner(''), 3000);
+}
+
+function drawSparkline() {
+  const cvs = document.getElementById('spark');
+  const ctx = cvs.getContext('2d');
+  const w = cvs.width, h = cvs.height;
+  ctx.clearRect(0, 0, w, h);
+  if (latencyHistory.length < 2) return;
+  const maxV = Math.max(1000, ...latencyHistory);
+  ctx.beginPath();
+  for (let i = 0; i < latencyHistory.length; i++) {
+    const x = (i / (latencyHistory.length - 1)) * w;
+    const y = h - 4 - (latencyHistory[i] / maxV) * (h - 8);
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.strokeStyle = '#34d399';
+  ctx.lineWidth = 1.8;
+  ctx.stroke();
+}
+
+function flushCanvasLayer(renderMode, r, g, b, hasPath) {
+  if (!hasPath) return;
+  if (renderMode === 2) {
+    vecCtx.strokeStyle = `rgb(${Math.max(55,r)},${Math.max(70,g)},${Math.max(95,b)})`;
+    vecCtx.lineWidth = 1.1;
+    vecCtx.stroke();
+  } else if (renderMode === 3) {
+    vecCtx.fillStyle = `rgb(${r},${g},${b})`;
+    vecCtx.fill('evenodd');
+    vecCtx.strokeStyle = '#11131a';
+    vecCtx.lineWidth = 1.15;
+    vecCtx.stroke();
+  } else if (renderMode === 1) {
+    vecCtx.fillStyle = `rgb(${r},${g},${b})`;
+    vecCtx.fill('evenodd');
+  } else {
+    // Smooth Fill (Seam-Free): matching bevel stroke scaled with simplify_eps seals 100% of AA cracks & Bezier gaps!
+    const col = `rgb(${r},${g},${b})`;
+    const epsVal = parseFloat(document.getElementById('rEps').value) || 1.0;
+    vecCtx.strokeStyle = col;
+    vecCtx.lineWidth = Math.max(1.5, epsVal * 1.65);
+    vecCtx.lineJoin = 'bevel';
+    vecCtx.stroke();
+    vecCtx.fillStyle = col;
+    vecCtx.fill('evenodd');
+  }
+}
+
+function renderBinCanvas(buf) {
+  const dv = new DataView(buf);
+  const u8 = new Uint8Array(buf);
+  const w = dv.getUint32(1, true);
+  const h = dv.getUint32(5, true);
+  const bgR = u8[45], bgG = u8[46], bgB = u8[47], renderMode = u8[48];
+
+  const dpr = w >= 960 ? 1 : Math.min(window.devicePixelRatio || 1, 1.5);
+  const cw = Math.round(w * dpr), ch = Math.round(h * dpr);
+  if (vecCanvas.width !== cw || vecCanvas.height !== ch) {
+    vecCanvas.width = cw;
+    vecCanvas.height = ch;
+  }
+
+  vecCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  vecCtx.fillStyle = renderMode === 2 ? '#07090f' : `rgb(${bgR},${bgG},${bgB})`;
+  vecCtx.fillRect(0, 0, w, h);
+  vecCtx.lineJoin = 'round';
+  vecCtx.lineCap = 'round';
+
+  let i = 49, len = buf.byteLength;
+  let cr = 0, cg = 0, cb = 0, hasPath = false;
+  vecCtx.beginPath();
+
+  while (i < len) {
+    const op = u8[i++];
+    if (op === 0x01) {
+      vecCtx.moveTo(dv.getFloat32(i, true), dv.getFloat32(i + 4, true));
+      i += 8; hasPath = true;
+    } else if (op === 0x02) {
+      vecCtx.lineTo(dv.getFloat32(i, true), dv.getFloat32(i + 4, true));
+      i += 8;
+    } else if (op === 0x03) {
+      vecCtx.quadraticCurveTo(
+        dv.getFloat32(i, true), dv.getFloat32(i + 4, true),
+        dv.getFloat32(i + 8, true), dv.getFloat32(i + 12, true)
+      );
+      i += 16;
+    } else if (op === 0x04) {
+      vecCtx.bezierCurveTo(
+        dv.getFloat32(i, true), dv.getFloat32(i + 4, true),
+        dv.getFloat32(i + 8, true), dv.getFloat32(i + 12, true),
+        dv.getFloat32(i + 16, true), dv.getFloat32(i + 20, true)
+      );
+      i += 24;
+    } else if (op === 0x05) {
+      vecCtx.closePath();
+    } else if (op === 0x10) {
+      flushCanvasLayer(renderMode, cr, cg, cb, hasPath);
+      vecCtx.beginPath();
+      hasPath = false;
+      cr = u8[i]; cg = u8[i + 1]; cb = u8[i + 2];
+      i += 3;
+    } else {
+      break;
+    }
+  }
+  flushCanvasLayer(renderMode, cr, cg, cb, hasPath);
+}
+
+function updateHudFromPacket(buf, payloadBytes, modeLabel) {
+  const dv = new DataView(buf);
+  const w = dv.getUint32(1, true);
+  const h = dv.getUint32(5, true);
+  const pre = dv.getUint32(9, true);
+  const pal = dv.getUint32(13, true);
+  const qnt = dv.getUint32(17, true);
+  const cnt = dv.getUint32(21, true);
+  const svgT = dv.getUint32(25, true);
+  const tot = Math.max(1, dv.getUint32(29, true));
+  const nContours = dv.getUint32(33, true);
+  const nNodes = dv.getUint32(37, true);
+
+  const now = performance.now();
+  liveFrameTimes.push(now);
+  while (liveFrameTimes.length > 0 && now - liveFrameTimes[0] > 1000) liveFrameTimes.shift();
+
+  document.getElementById('mTime').textContent = tot >= 1000 ? (tot / 1000).toFixed(2) + ' ms' : tot + ' µs';
+  document.getElementById('mMaxFps').textContent = Math.round(1_000_000 / tot).toLocaleString() + ' fps';
+  document.getElementById('mLiveFps').textContent = liveFrameTimes.length + ' fps';
+  document.getElementById('mPaths').textContent = nContours.toLocaleString();
+  document.getElementById('mNodes').textContent = nNodes.toLocaleString();
+  document.getElementById('mSize').textContent = (payloadBytes / 1024).toFixed(1) + ' KB';
+  const rawRgb = w * h * 3;
+  document.getElementById('mRatio').textContent = (rawRgb / Math.max(1, payloadBytes)).toFixed(1) + '×';
+  document.getElementById('resBadge').textContent = `${w} × ${h} ${modeLabel}`;
+
+  const sum = Math.max(1, pre + pal + qnt + cnt + svgT);
+  document.getElementById('segPre').style.width = (pre * 100 / sum) + '%';
+  document.getElementById('segPal').style.width = (pal * 100 / sum) + '%';
+  document.getElementById('segQnt').style.width = (qnt * 100 / sum) + '%';
+  document.getElementById('segCnt').style.width = (cnt * 100 / sum) + '%';
+  document.getElementById('segSvg').style.width = (svgT * 100 / sum) + '%';
+  document.getElementById('lPre').textContent = pre;
+  document.getElementById('lPal').textContent = pal;
+  document.getElementById('lQnt').textContent = qnt;
+  document.getElementById('lCnt').textContent = cnt;
+  document.getElementById('lSvg').textContent = svgT;
+
+  latencyHistory.push(tot);
+  if (latencyHistory.length > 90) latencyHistory.shift();
+  drawSparkline();
+}
+
+// VSync-locked render loop with credit ack: browser NEVER stalls or builds WebSocket backlog!
+function renderLoop() {
+  if (pendingBinBuf) {
+    const buf = pendingBinBuf;
+    pendingBinBuf = null;
+    browserInFlight = false;
+    renderBinCanvas(buf);
+    updateHudFromPacket(buf, buf.byteLength - 49, 'GPU Vector');
+    wsSend('ack');
+  } else if (pendingSvgBuf) {
+    const buf = pendingSvgBuf;
+    pendingSvgBuf = null;
+    browserInFlight = false;
+    lastSvgText = decoder.decode(new Uint8Array(buf, 45));
+    svgDomWrap.innerHTML = lastSvgText;
+    if (recording && !gpuMode) {
+      recordedFrames.push(lastSvgText);
+      document.getElementById('recBtn').textContent = `⏹ Stop (${recordedFrames.length}f)`;
+    }
+    updateHudFromPacket(buf, buf.byteLength - 45, 'SVG DOM');
+    wsSend('ack');
+  }
+  requestAnimationFrame(renderLoop);
+}
+requestAnimationFrame(renderLoop);
+
+function connectWs() {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  ws = new WebSocket(`${proto}//${location.host}/ws?fmt=${gpuMode ? 'bin' : 'svg'}`);
+  ws.binaryType = 'arraybuffer';
+
+  ws.onopen = () => {
+    wsSend('ack');
+  };
+
+  ws.onmessage = (ev) => {
+    if (typeof ev.data === 'string') {
+      if (ev.data.startsWith('status:')) {
+        const rest = ev.data.slice(7);
+        const parts = Object.fromEntries(rest.split('|').map(s => s.split('=')));
+        const mode = parseInt(parts.mode || '0', 10);
+        if (mode === 0) setActiveSourceBtn('srcNative');
+        else if (mode === 1) setActiveSourceBtn('srcBrowser');
+        else if (mode === 2) setActiveSourceBtn('srcDemo');
+        else if (mode === 4) setActiveSourceBtn(null);
+        if (parts.cam && (parts.cam.startsWith('native_err:') || parts.cam.startsWith('native_wait:'))) {
+          showBanner(parts.cam.split(':').slice(1).join(':') + ' — Click "Browser Cam" to use your webcam via WebRTC!');
+        }
+      }
+      return;
+    }
+
+    const buf = ev.data;
+    if (buf.byteLength < 46) return;
+    const kind = new Uint8Array(buf, 0, 1)[0];
+    if (kind === 0x04) {
+      pendingBinBuf = buf; // O(1) drop-oldest: zero lag buildup!
+    } else if (kind === 0x01) {
+      pendingSvgBuf = buf;
+    }
+  };
+
+  ws.onclose = () => {
+    setTimeout(connectWs, 1000);
+  };
+}
+
+// Keyboard shortcuts
+window.addEventListener('keydown', (e) => {
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+  if (e.code === 'Space') { e.preventDefault(); togglePause(); }
+  else if (e.key === 's' || e.key === 'S') downloadSvg();
+  else if (e.key === 'r' || e.key === 'R') resetZoom();
+  else if (e.key === 'w' || e.key === 'W') setRender(state.render === 2 ? 0 : 2);
+  else if (e.key === 'm' || e.key === 'M') {
+    if (document.getElementById('audioBtn').style.display !== 'none') toggleAudio();
+  }
+});
+
+// Load hardware, audio availability, devices & sync sliders with CLI config
+fetch('/api/info').then(r => r.json()).then(info => {
+  document.getElementById('hwBadge').textContent =
+    `RUST · ${info.arch.toUpperCase()} SIMD · ${info.threads}T`;
+  if (info.has_audio) {
+    document.getElementById('audioBtn').style.display = 'inline-flex';
+  }
+  if (info.devices && info.devices.length > 0) {
+    const sel = document.getElementById('deviceSelect');
+    sel.innerHTML = info.devices.map((d, i) => `<option value="${i}">${d}</option>`).join('');
+    document.getElementById('deviceSection').style.display = 'flex';
+  }
+  if (info.cfg) {
+    const c = info.cfg;
+    document.getElementById('rWidth').value = Math.min(1920, c.width);
+    document.getElementById('rColors').value = c.colors;
+    document.getElementById('rEps').value = c.eps;
+    document.getElementById('rSmooth').value = c.smooth;
+    document.getElementById('rBlur').value = c.blur;
+    document.getElementById('rArea').value = c.min_area;
+    document.getElementById('rCorner').value = c.corner;
+    document.getElementById('cDespeckle').checked = c.despeckle;
+    document.getElementById('cTemporal').checked = c.temporal;
+    document.getElementById('cMirror').checked = c.mirror;
+    state.style = c.style; state.render = c.render; state.curve = c.curve;
+    document.querySelectorAll('[data-style]').forEach(el => el.classList.toggle('active', +el.dataset.style === c.style));
+    document.querySelectorAll('[data-render]').forEach(el => el.classList.toggle('active', +el.dataset.render === c.render));
+    document.querySelectorAll('[data-curve]').forEach(el => el.classList.toggle('active', +el.dataset.curve === c.curve));
+    document.getElementById('vWidth').textContent = Math.min(1920, c.width) + ' px';
+    document.getElementById('vColors').textContent = c.colors;
+    document.getElementById('vEps').textContent = (+c.eps).toFixed(1) + ' px';
+    document.getElementById('vSmooth').textContent = c.smooth + ' pass' + (c.smooth == 1 ? '' : 'es');
+    document.getElementById('vBlur').textContent = c.blur + ' pass' + (c.blur == 1 ? '' : 'es');
+    document.getElementById('vArea').textContent = c.min_area + ' px²';
+    document.getElementById('vCorner').textContent = c.corner + '°';
+  }
+}).catch(() => {});
+
+connectWs();
+</script>
+</body>
+</html>

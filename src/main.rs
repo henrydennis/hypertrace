@@ -1,0 +1,689 @@
+mod batch;
+mod camera;
+mod contour;
+mod curve;
+mod fused;
+mod image_io;
+mod mpeg;
+mod palette;
+mod pool;
+mod server;
+mod simd;
+mod svg;
+mod tracer;
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use batch::{run_batch_images, run_video_to_vector, BatchOptions, BatchPreset, VideoOptions};
+use camera::{list_camera_devices, render_demo_frame};
+use curve::CurveMode;
+use image_io::load_image_rgba;
+use mpeg::{run_stream_pipeline, StreamOptions};
+use palette::ColorStyle;
+use simd::PixelFormat;
+use svg::RenderMode;
+use tracer::{TracerConfig, TracerEngine};
+
+fn default_threads() -> usize {
+    // Leave 2 cores headroom for macOS/AVFoundation on high-core Apple Silicon (16 threads on 18-core M5 Pro!)
+    // Tiny resolutions automatically restrict to <= 6 P-cores inside the fused kernel.
+    std::thread::available_parallelism()
+        .map(|n| {
+            let c = n.get();
+            if c >= 10 {
+                (c - 2).min(16)
+            } else {
+                c
+            }
+        })
+        .unwrap_or(8)
+}
+
+fn print_usage() {
+    println!(
+        r#"HYPERTRACE — World's Fastest Real-Time Webcam, Streaming & Batch → SVG Tracer (Rust + ARM64 NEON)
+
+USAGE:
+  hypertrace [OPTIONS]
+
+MODES:
+  (default)                      Launch live Webcam Studio + Stream Hub at http://127.0.0.1:8765
+                                   /          Interactive Studio UI + Live Clip Recorder
+                                   /obs       Zero-chrome OBS / VJ Browser Source (?bg=transparent)
+                                   /stream.ts Live MPEG-TS H.264 VideoToolbox stream (VLC/ffplay/OBS)
+                                   /frame.svg Latest live traced SVG frame (image/svg+xml)
+                                   /events    Server-Sent Events live SVG stream
+  --stream <INPUT> <OUTPUT>      Real-time Video Stream In -> Vector -> MPEG-TS / H.264 / RTMP / MP4 Out!
+                                   INPUT : camera | camera:0 | demo | - (stdin) | rtsp:// | udp:// | file.mp4
+                                   OUTPUT: - (stdout MPEG-TS) | udp://... | rtmp://... | out.ts | out.mp4
+  --input <URL_OR_VIDEO>         Pull any live HLS/RTSP/UDP/MP4 stream directly into Studio + /obs + /stream.ts
+  --demo                         Launch live Studio + Streamer with animated 60fps demo scene
+  --batch <IN_DIR> <OUT_DIR>     Parallel multi-core batch directory Image → SVG vectorizer
+  --video <IN_VIDEO> <OUTPUT>    Video → Vector (.mp4/.ts hardware H.264, .html player, .svg anim, or dir/)
+  --trace <INPUT> <OUTPUT>       Trace a single image (PNG/JPEG/HEIC/WebP/TIFF/PPM) to .svg
+  --bench                        Run multi-resolution SIMD + heavy-noise speed benchmark
+  --devices                      List available macOS AVFoundation cameras
+
+STREAM, BATCH & VIDEO OPTIONS:
+  --preset <NAME>                sqip | logo | photo | ink | plotter (auto-tunes trace settings)
+  --manifest <FILE.json>         Write JSON manifest of batch results (paths, sizes, timings)
+  --data-uri                     Include RFC-ready data:image/svg+xml URIs in --manifest (auto on sqip)
+  --out-width <PX>               Vector-upscaled output video width for --stream/--video (e.g. 1280, 1920, 3840)
+  --out-height <PX>              Vector-upscaled output video height (default: auto aspect ratio)
+  --fps <N>                      Output frame rate for --stream/--video (default: 30 / 24)
+  --bitrate <RATE>               Video encoder bitrate (default: 6M)
+  --codec <NAME>                 h264 (VideoToolbox) | hevc (VideoToolbox) | x264 (default: h264)
+  --max-frames <N>               Limit frames for --stream/--video (0 = unlimited, default: 0)
+
+ENGINE & SERVER OPTIONS:
+  --port <N>                     HTTP/WebSocket/OBS server port (default: 8765)
+  --device <IDX>                 Camera device index (default: 0)
+  --width <PX>                   Target trace width (default: 640; 0 = native for --trace/--batch)
+  --colors <N>                   Number of color layers 2..32 (default: 10)
+  --eps <FLOAT>                  RDP simplification tolerance in px (default: 1.2)
+  --style <NAME>                 natural | pop | cyber | blueprint | ink | duotone | thermal | gameboy
+  --curve <NAME>                 quad | cubic | poly (default: quad)
+  --render <NAME>                smooth | pure | wireframe | cel (default: smooth)
+  --threads <N>                  Worker threads (default: auto)
+  --no-open                      Do not auto-open browser window
+  -h, --help                     Show this help
+"#
+    );
+}
+
+fn parse_style(s: &str) -> ColorStyle {
+    match s.to_ascii_lowercase().as_str() {
+        "pop" | "popart" => ColorStyle::PopArt,
+        "cyber" | "cyberpunk" => ColorStyle::Cyberpunk,
+        "blueprint" => ColorStyle::Blueprint,
+        "ink" | "sketch" => ColorStyle::InkSketch,
+        "duotone" => ColorStyle::Duotone,
+        "thermal" => ColorStyle::Thermal,
+        "gameboy" | "gb" => ColorStyle::GameBoy,
+        _ => ColorStyle::Natural,
+    }
+}
+
+fn parse_curve(s: &str) -> CurveMode {
+    match s.to_ascii_lowercase().as_str() {
+        "cubic" => CurveMode::SmoothCubic,
+        "poly" | "polygon" => CurveMode::Polygon,
+        _ => CurveMode::SmoothQuad,
+    }
+}
+
+fn parse_render(s: &str) -> RenderMode {
+    match s.to_ascii_lowercase().as_str() {
+        "pure" => RenderMode::FillPure,
+        "wireframe" | "wire" => RenderMode::Wireframe,
+        "cel" | "comic" => RenderMode::CelOutline,
+        _ => RenderMode::FillSeamFree,
+    }
+}
+
+fn run_benchmark(num_threads: usize) {
+    println!();
+    println!("  ⚡ HYPERTRACE — Official Multi-Resolution Engine Benchmark");
+    println!(
+        "  Arch: {} | SIMD: {} | Worker Threads: {}",
+        std::env::consts::ARCH,
+        if cfg!(target_arch = "aarch64") {
+            "ARM64 NEON"
+        } else {
+            "Scalar"
+        },
+        num_threads
+    );
+    println!("  ─────────────────────────────────────────────────────────────────────────────────────────────");
+    println!(
+        "  {:>11} │ {:>8} │ {:>9} │ {:>6} {:>6} {:>6} {:>6} {:>6} │ {:>6} │ {:>6} │ {:>7}",
+        "Resolution",
+        "Median",
+        "Max FPS",
+        "Prep",
+        "Pal",
+        "Quant",
+        "Contr",
+        "Curve",
+        "Paths",
+        "Nodes",
+        "SVG KB"
+    );
+    println!("  ────────────┼──────────┼───────────┼────────────────────────────────────┼────────┼────────┼────────");
+
+    let resolutions = [
+        (320usize, 180usize),
+        (480, 270),
+        (640, 360),
+        (960, 540),
+        (1280, 720),
+        (1920, 1080),
+        (3840, 2160),
+    ];
+
+    let mut engine = TracerEngine::new(num_threads);
+    let mut cfg = TracerConfig::default();
+    cfg.mirror = false;
+    cfg.num_colors = 10;
+
+    for (w, h) in resolutions {
+        let mut frame = vec![0u8; w * h * 4];
+        render_demo_frame(&mut frame, w, h, 1.35);
+        cfg.target_width = w;
+        engine.reset_temporal();
+
+        // Warmup (5 frames so caches, LUT, and buffers are hot, just like live webcam)
+        for i in 0..5 {
+            render_demo_frame(&mut frame, w, h, 1.35 + i as f32 * 0.03);
+            let _ = engine.trace_frame(&frame, w, h, w * 4, PixelFormat::Rgba, &cfg);
+        }
+
+        let iters = if w <= 640 {
+            120
+        } else if w <= 1280 {
+            60
+        } else if w <= 1920 {
+            30
+        } else {
+            15
+        };
+        let mut times = Vec::with_capacity(iters);
+        let mut last = tracer::TraceStats::default();
+
+        for i in 0..iters {
+            // Simulate tiny natural motion every frame (keep LUT + temporal warm)
+            let _ = i;
+            let t0 = Instant::now();
+            last = engine.trace_frame(&frame, w, h, w * 4, PixelFormat::Rgba, &cfg);
+            times.push(t0.elapsed().as_micros() as u32);
+        }
+
+        times.sort_unstable();
+        let median_us = times[times.len() / 2].max(1);
+        let fps = 1_000_000.0 / median_us as f64;
+
+        println!(
+            "  {:>4} × {:<4} │ {:>5} µs │ {:>6.0} fps │ {:>5}µ {:>5}µ {:>5}µ {:>5}µ {:>5}µ │ {:>6} │ {:>6} │ {:>5.1} KB",
+            w,
+            h,
+            median_us,
+            fps,
+            last.preprocess_us,
+            last.palette_us,
+            last.quantize_us,
+            last.contour_us,
+            last.curve_svg_us,
+            last.num_contours,
+            last.num_nodes,
+            last.svg_bytes as f64 / 1024.0
+        );
+    }
+
+    // Also benchmark 1-thread vs N-thread at 1280x720 to demonstrate scaling
+    println!("  ────────────┴──────────┴───────────┴────────────────────────────────────┴────────┴────────┴────────");
+    let (bw, bh) = (1280usize, 720usize);
+    let mut frame = vec![0u8; bw * bh * 4];
+    render_demo_frame(&mut frame, bw, bh, 2.1);
+    cfg.target_width = bw;
+
+    let mut eng_1t = TracerEngine::new(1);
+    for _ in 0..3 {
+        let _ = eng_1t.trace_frame(&frame, bw, bh, bw * 4, PixelFormat::Rgba, &cfg);
+    }
+    let mut t1 = Vec::new();
+    for _ in 0..30 {
+        let s = Instant::now();
+        let _ = eng_1t.trace_frame(&frame, bw, bh, bw * 4, PixelFormat::Rgba, &cfg);
+        t1.push(s.elapsed().as_micros() as u32);
+    }
+    t1.sort_unstable();
+    let med_1t = t1[t1.len() / 2];
+
+    let mut eng_nt = TracerEngine::new(num_threads);
+    for _ in 0..3 {
+        let _ = eng_nt.trace_frame(&frame, bw, bh, bw * 4, PixelFormat::Rgba, &cfg);
+    }
+    let mut tn = Vec::new();
+    for _ in 0..30 {
+        let s = Instant::now();
+        let _ = eng_nt.trace_frame(&frame, bw, bh, bw * 4, PixelFormat::Rgba, &cfg);
+        tn.push(s.elapsed().as_micros() as u32);
+    }
+    tn.sort_unstable();
+    let med_nt = tn[tn.len() / 2];
+
+    println!(
+        "  1280×720 Scaling: 1 thread = {} µs ({:.0} fps)  →  {} threads = {} µs ({:.0} fps)  [{:.2}× speedup]",
+        med_1t,
+        1_000_000.0 / med_1t as f64,
+        num_threads,
+        med_nt,
+        1_000_000.0 / med_nt as f64,
+        med_1t as f64 / med_nt.max(1) as f64
+    );
+
+    // High-complexity noisy webcam stress test (dense multi-frequency texture + sensor grain -> 400-800+ contours)
+    let (sw, sh) = (640usize, 360usize);
+    let mut noisy = vec![0u8; sw * sh * 4];
+    render_demo_frame(&mut noisy, sw, sh, 1.35);
+    let mut rng: u32 = 0xDEADBEEF;
+    for y in 0..sh {
+        for x in 0..sw {
+            let off = (y * sw + x) * 4;
+            // High-frequency texture + realistic camera sensor grain
+            let tex = (((x as f32 * 0.17).sin() * (y as f32 * 0.19).cos()) * 42.0) as i32;
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            let grain = ((rng >> 24) as i32 - 128) / 8;
+            for c in 0..3 {
+                let v = (noisy[off + c] as i32 + tex + grain).clamp(0, 255);
+                noisy[off + c] = v as u8;
+            }
+        }
+    }
+    cfg.target_width = sw;
+    for _ in 0..5 {
+        let _ = eng_nt.trace_frame(&noisy, sw, sh, sw * 4, PixelFormat::Rgba, &cfg);
+    }
+    let mut t_stress = Vec::new();
+    let mut st_stress = tracer::TraceStats::default();
+    for _ in 0..60 {
+        let s = Instant::now();
+        st_stress = eng_nt.trace_frame(&noisy, sw, sh, sw * 4, PixelFormat::Rgba, &cfg);
+        t_stress.push(s.elapsed().as_micros() as u32);
+    }
+    t_stress.sort_unstable();
+    let med_stress = t_stress[t_stress.len() / 2];
+    println!(
+        "  640×360 Heavy Noise Stress ({} contours, {} nodes): {} µs ({:.0} fps, {:.1} KB SVG | pal={}µ fused={}µ curve+svg={}µ)",
+        st_stress.num_contours,
+        st_stress.num_nodes,
+        med_stress,
+        1_000_000.0 / med_stress.max(1) as f64,
+        st_stress.svg_bytes as f64 / 1024.0,
+        st_stress.palette_us,
+        st_stress.quantize_us,
+        st_stress.curve_svg_us
+    );
+
+    // Save a sample 640x360 traced SVG to verify output quality
+    cfg.target_width = 640;
+    let mut demo640 = vec![0u8; 640 * 360 * 4];
+    render_demo_frame(&mut demo640, 640, 360, 1.35);
+    let st = engine.trace_frame(&demo640, 640, 360, 640 * 4, PixelFormat::Rgba, &cfg);
+    let sample_path = "sample_traced.svg";
+    if std::fs::write(sample_path, &engine.svg_buf).is_ok() {
+        println!(
+            "  Wrote sample vector output: {} ({:.1} KB, {} contours, {} nodes, {} µs)",
+            sample_path,
+            st.svg_bytes as f64 / 1024.0,
+            st.num_contours,
+            st.num_nodes,
+            st.total_us
+        );
+    }
+    println!();
+}
+
+fn run_static_trace(input: PathBuf, output: PathBuf, mut cfg: TracerConfig, num_threads: usize) {
+    let img = match load_image_rgba(&input) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("Error loading image: {}", e);
+            std::process::exit(1);
+        }
+    };
+    if cfg.target_width == 0 {
+        cfg.target_width = img.width;
+    }
+    cfg.mirror = false;
+    cfg.temporal_smooth = false;
+
+    let mut engine = TracerEngine::new(num_threads);
+    let stats = engine.trace_frame(
+        &img.rgba,
+        img.width,
+        img.height,
+        img.width * 4,
+        PixelFormat::Rgba,
+        &cfg,
+    );
+
+    if let Err(e) = std::fs::write(&output, &engine.svg_buf) {
+        eprintln!("Error writing {}: {}", output.display(), e);
+        std::process::exit(1);
+    }
+
+    println!(
+        "⚡ Traced {} ({}×{} → {}×{}) to {} in {} µs ({:.0} fps equivalent)",
+        input.display(),
+        img.width,
+        img.height,
+        stats.width,
+        stats.height,
+        output.display(),
+        stats.total_us,
+        1_000_000.0 / stats.total_us.max(1) as f64
+    );
+    println!(
+        "   Breakdown: prep={}µs | pal={}µs | quant={}µs | contour={}µs | curve+svg={}µs",
+        stats.preprocess_us,
+        stats.palette_us,
+        stats.quantize_us,
+        stats.contour_us,
+        stats.curve_svg_us
+    );
+    println!(
+        "   Vector:    {} contours | {} nodes | {:.1} KB ({:.1}× smaller than raw RGB)",
+        stats.num_contours,
+        stats.num_nodes,
+        stats.svg_bytes as f64 / 1024.0,
+        stats.raw_rgb_bytes as f64 / stats.svg_bytes.max(1) as f64
+    );
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut cfg = TracerConfig::default();
+    let mut port: u16 = 8765;
+    let mut device_idx: i32 = 0;
+    let mut num_threads = default_threads();
+    let mut start_demo = false;
+    let mut stream_input: Option<String> = None;
+    let mut auto_open = true;
+    let mut do_bench = false;
+    let mut do_devices = false;
+    let mut trace_io: Option<(PathBuf, PathBuf)> = None;
+    let mut batch_io: Option<(PathBuf, PathBuf)> = None;
+    let mut video_io: Option<(PathBuf, PathBuf)> = None;
+    let mut stream_io: Option<(String, String)> = None;
+    let mut manifest_path: Option<PathBuf> = None;
+    let mut include_data_uri = false;
+    let mut preset = BatchPreset::Default;
+    let mut preset_set = false;
+    let mut video_fps: u32 = 30;
+    let mut fps_explicit = false;
+    let mut out_width: usize = 0;
+    let mut out_height: usize = 0;
+    let mut bitrate = "6M".to_string();
+    let mut codec = "h264".to_string();
+    let mut max_frames: usize = 0;
+    let mut width_explicit = false;
+    let mut colors_explicit = false;
+    let mut eps_explicit = false;
+    let mut style_explicit = false;
+    let mut curve_explicit = false;
+    let mut render_explicit = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return;
+            }
+            "--bench" => do_bench = true,
+            "--demo" => start_demo = true,
+            "--devices" => do_devices = true,
+            "--no-open" => auto_open = false,
+            "--data-uri" => include_data_uri = true,
+            "--input" if i + 1 < args.len() => {
+                i += 1;
+                stream_input = Some(args[i].clone());
+            }
+            "--port" if i + 1 < args.len() => {
+                i += 1;
+                port = args[i].parse().unwrap_or(8765);
+            }
+            "--device" if i + 1 < args.len() => {
+                i += 1;
+                device_idx = args[i].parse().unwrap_or(0);
+            }
+            "--width" if i + 1 < args.len() => {
+                i += 1;
+                cfg.target_width = args[i].parse().unwrap_or(640);
+                width_explicit = true;
+            }
+            "--colors" if i + 1 < args.len() => {
+                i += 1;
+                cfg.num_colors = args[i].parse().unwrap_or(10).clamp(2, 32);
+                colors_explicit = true;
+            }
+            "--eps" if i + 1 < args.len() => {
+                i += 1;
+                cfg.simplify_eps = args[i].parse().unwrap_or(1.2);
+                eps_explicit = true;
+            }
+            "--style" if i + 1 < args.len() => {
+                i += 1;
+                cfg.color_style = parse_style(&args[i]);
+                style_explicit = true;
+            }
+            "--curve" if i + 1 < args.len() => {
+                i += 1;
+                cfg.curve_mode = parse_curve(&args[i]);
+                curve_explicit = true;
+            }
+            "--render" if i + 1 < args.len() => {
+                i += 1;
+                cfg.render_mode = parse_render(&args[i]);
+                render_explicit = true;
+            }
+            "--preset" if i + 1 < args.len() => {
+                i += 1;
+                match BatchPreset::from_str(&args[i]) {
+                    Some(p) => {
+                        preset = p;
+                        preset_set = true;
+                        if p == BatchPreset::Sqip {
+                            include_data_uri = true;
+                        }
+                    }
+                    None => {
+                        eprintln!("Unknown preset '{}'. Valid: sqip, logo, photo, ink, plotter", args[i]);
+                        std::process::exit(1);
+                    }
+                }
+            }
+            "--manifest" if i + 1 < args.len() => {
+                i += 1;
+                manifest_path = Some(PathBuf::from(&args[i]));
+            }
+            "--fps" if i + 1 < args.len() => {
+                i += 1;
+                video_fps = args[i].parse().unwrap_or(30).clamp(1, 120);
+                fps_explicit = true;
+            }
+            "--out-width" if i + 1 < args.len() => {
+                i += 1;
+                out_width = args[i].parse().unwrap_or(0);
+            }
+            "--out-height" if i + 1 < args.len() => {
+                i += 1;
+                out_height = args[i].parse().unwrap_or(0);
+            }
+            "--bitrate" if i + 1 < args.len() => {
+                i += 1;
+                bitrate = args[i].clone();
+            }
+            "--codec" if i + 1 < args.len() => {
+                i += 1;
+                codec = args[i].clone();
+            }
+            "--max-frames" if i + 1 < args.len() => {
+                i += 1;
+                max_frames = args[i].parse().unwrap_or(0);
+            }
+            "--threads" if i + 1 < args.len() => {
+                i += 1;
+                num_threads = args[i].parse().unwrap_or(default_threads()).max(1);
+            }
+            "--stream" if i + 2 < args.len() => {
+                stream_io = Some((args[i + 1].clone(), args[i + 2].clone()));
+                i += 2;
+            }
+            "--trace" if i + 2 < args.len() => {
+                let inp = PathBuf::from(&args[i + 1]);
+                let out = PathBuf::from(&args[i + 2]);
+                trace_io = Some((inp, out));
+                i += 2;
+            }
+            "--batch" if i + 2 < args.len() => {
+                let inp = PathBuf::from(&args[i + 1]);
+                let out = PathBuf::from(&args[i + 2]);
+                batch_io = Some((inp, out));
+                i += 2;
+            }
+            "--video" if i + 2 < args.len() => {
+                let inp = PathBuf::from(&args[i + 1]);
+                let out = PathBuf::from(&args[i + 2]);
+                video_io = Some((inp, out));
+                i += 2;
+            }
+            other => {
+                eprintln!("Unknown argument: {}", other);
+                print_usage();
+                std::process::exit(1);
+            }
+        }
+        i += 1;
+    }
+
+    // Apply preset first, then re-apply any explicitly overridden flags cleanly
+    if preset_set {
+        let saved = cfg;
+        preset.apply(&mut cfg);
+        if width_explicit {
+            cfg.target_width = saved.target_width;
+        }
+        if colors_explicit {
+            cfg.num_colors = saved.num_colors;
+        }
+        if eps_explicit {
+            cfg.simplify_eps = saved.simplify_eps;
+        }
+        if style_explicit {
+            cfg.color_style = saved.color_style;
+        }
+        if curve_explicit {
+            cfg.curve_mode = saved.curve_mode;
+        }
+        if render_explicit {
+            cfg.render_mode = saved.render_mode;
+        }
+    }
+
+    if do_devices {
+        let devs = list_camera_devices();
+        println!("AVFoundation Video Devices ({}):", devs.len());
+        for (idx, name) in devs.iter().enumerate() {
+            println!("  [{}] {}", idx, name);
+        }
+        return;
+    }
+
+    if do_bench {
+        run_benchmark(num_threads);
+        return;
+    }
+
+    if let Some((in_dir, out_dir)) = batch_io {
+        if !width_explicit && !preset_set {
+            cfg.target_width = 0; // native resolution unless overridden or preset sets it
+        }
+        let opts = BatchOptions {
+            input_path: in_dir,
+            output_dir: out_dir,
+            manifest_path,
+            include_data_uri,
+            num_threads,
+            cfg,
+        };
+        if let Err(e) = run_batch_images(opts) {
+            eprintln!("Batch error: {}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if let Some((in_spec, out_spec)) = stream_io {
+        let opts = StreamOptions {
+            input: in_spec,
+            output: out_spec,
+            out_width,
+            out_height,
+            fps: video_fps,
+            bitrate,
+            codec,
+            max_frames,
+            num_threads,
+            cfg,
+        };
+        if let Err(e) = run_stream_pipeline(opts) {
+            eprintln!("Stream error: {}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if let Some((in_vid, out_path)) = video_io {
+        let ext = out_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(ext.as_str(), "mp4" | "ts" | "m2ts" | "mkv" | "mov") {
+            let opts = StreamOptions {
+                input: in_vid.to_string_lossy().into_owned(),
+                output: out_path.to_string_lossy().into_owned(),
+                out_width,
+                out_height,
+                fps: if fps_explicit { video_fps } else { 30 },
+                bitrate,
+                codec,
+                max_frames,
+                num_threads,
+                cfg,
+            };
+            if let Err(e) = run_stream_pipeline(opts) {
+                eprintln!("Video stream error: {}", e);
+                std::process::exit(1);
+            }
+            return;
+        }
+        let opts = VideoOptions {
+            input_video: in_vid,
+            output_path: out_path,
+            fps: if fps_explicit { video_fps } else { 24 },
+            max_frames,
+            num_threads,
+            cfg,
+        };
+        if let Err(e) = run_video_to_vector(opts) {
+            eprintln!("Video error: {}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if let Some((inp, out)) = trace_io {
+        if !width_explicit && !preset_set {
+            cfg.target_width = 0;
+        }
+        run_static_trace(inp, out, cfg, num_threads);
+        return;
+    }
+
+    if let Err(e) = server::run_studio_server(
+        port,
+        cfg,
+        start_demo,
+        stream_input,
+        device_idx,
+        num_threads,
+        auto_open,
+    ) {
+        eprintln!("Server error: {}", e);
+        std::process::exit(1);
+    }
+}

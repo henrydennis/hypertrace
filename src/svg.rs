@@ -1,0 +1,445 @@
+//! Zero-allocation, ultra-fast half-pixel fixed-point SVG path serializer (< 30µs/frame!).
+//!
+//! Uses a 2-digit decimal LUT, relative path commands (`m`, `l`, `h`, `v`, `q`, `c`, `z`),
+//! implicit repeated-command elision, and zero-drift half-pixel pen tracking.
+
+use crate::curve::PathCmd;
+use crate::palette::Rgb;
+
+const DEC_LUT: &[u8; 200] = b"00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";
+
+const HEX_LUT: &[u8; 16] = b"0123456789abcdef";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderMode {
+    /// Filled smooth color regions + tiny matching seam-seal stroke (zero AA cracks!).
+    FillSeamFree = 0,
+    /// Pure filled color regions (minimal bytes).
+    FillPure = 1,
+    /// Glowing vector wireframe (no fill, colored strokes!).
+    Wireframe = 2,
+    /// Comic cel-shaded (colored fill + crisp dark ink outline!).
+    CelOutline = 3,
+}
+
+impl RenderMode {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::FillPure,
+            2 => Self::Wireframe,
+            3 => Self::CelOutline,
+            _ => Self::FillSeamFree,
+        }
+    }
+}
+
+/// Writes an unsigned integer directly to `ptr` using 16-bit 2-digit LUT loads/stores (zero Vec::push overhead!).
+/// Safety: caller must ensure at least 10 bytes of writable capacity at `ptr`.
+#[inline(always)]
+unsafe fn write_u32_raw(mut ptr: *mut u8, mut v: u32) -> *mut u8 {
+    if v < 10 {
+        *ptr = b'0' + v as u8;
+        return ptr.add(1);
+    }
+    if v < 100 {
+        let lut = DEC_LUT.as_ptr().add((v as usize) * 2);
+        std::ptr::copy_nonoverlapping(lut, ptr, 2);
+        return ptr.add(2);
+    }
+    if v < 1000 {
+        let hi = v / 100;
+        let lo = (v - hi * 100) as usize;
+        *ptr = b'0' + hi as u8;
+        let lut = DEC_LUT.as_ptr().add(lo * 2);
+        std::ptr::copy_nonoverlapping(lut, ptr.add(1), 2);
+        return ptr.add(3);
+    }
+    if v < 10000 {
+        let hi = (v / 100) as usize;
+        let lo = (v as usize) - hi * 100;
+        std::ptr::copy_nonoverlapping(DEC_LUT.as_ptr().add(hi * 2), ptr, 2);
+        std::ptr::copy_nonoverlapping(DEC_LUT.as_ptr().add(lo * 2), ptr.add(2), 2);
+        return ptr.add(4);
+    }
+    let mut tmp = [0u8; 10];
+    let mut pos = 10usize;
+    while v >= 100 {
+        let rem = (v % 100) as usize;
+        v /= 100;
+        pos -= 2;
+        tmp[pos] = DEC_LUT[rem * 2];
+        tmp[pos + 1] = DEC_LUT[rem * 2 + 1];
+    }
+    if v < 10 {
+        pos -= 1;
+        tmp[pos] = b'0' + v as u8;
+    } else {
+        let idx = (v as usize) * 2;
+        pos -= 2;
+        tmp[pos] = DEC_LUT[idx];
+        tmp[pos + 1] = DEC_LUT[idx + 1];
+    }
+    let count = 10 - pos;
+    std::ptr::copy_nonoverlapping(tmp.as_ptr().add(pos), ptr, count);
+    ptr = ptr.add(count);
+    ptr
+}
+
+/// Writes a half-pixel fixed-point signed integer `val2` directly to `ptr` (zero Vec::push checks!).
+/// Safety: caller must ensure at least 14 bytes of writable capacity at `ptr`.
+#[inline(always)]
+unsafe fn write_half_px_raw(mut ptr: *mut u8, val2: i32, leading_space: bool) -> *mut u8 {
+    let abs2 = if val2 < 0 {
+        *ptr = b'-';
+        ptr = ptr.add(1);
+        (-val2) as u32
+    } else {
+        if leading_space {
+            *ptr = b' ';
+            ptr = ptr.add(1);
+        }
+        val2 as u32
+    };
+    let whole = abs2 >> 1;
+    let half = (abs2 & 1) != 0;
+    if whole > 0 {
+        ptr = write_u32_raw(ptr, whole);
+        if half {
+            *ptr = b'.';
+            *ptr.add(1) = b'5';
+            ptr = ptr.add(2);
+        }
+    } else if half {
+        *ptr = b'.';
+        *ptr.add(1) = b'5';
+        ptr = ptr.add(2);
+    } else {
+        *ptr = b'0';
+        ptr = ptr.add(1);
+    }
+    ptr
+}
+
+/// Writes an unsigned integer `<= 999_999` into `buf` using 2-digit LUT (zero fmt overhead).
+#[inline(always)]
+pub fn push_u32(buf: &mut Vec<u8>, v: u32) {
+    buf.reserve(12);
+    unsafe {
+        let start = buf.as_mut_ptr().add(buf.len());
+        let end = write_u32_raw(start, v);
+        buf.set_len(end.offset_from(buf.as_ptr()) as usize);
+    }
+}
+
+#[inline(always)]
+pub fn push_hex_rgb(buf: &mut Vec<u8>, c: Rgb) {
+    buf.reserve(7);
+    unsafe {
+        let p = buf.as_mut_ptr().add(buf.len());
+        *p = b'#';
+        *p.add(1) = HEX_LUT[(c.r >> 4) as usize];
+        *p.add(2) = HEX_LUT[(c.r & 0xF) as usize];
+        *p.add(3) = HEX_LUT[(c.g >> 4) as usize];
+        *p.add(4) = HEX_LUT[(c.g & 0xF) as usize];
+        *p.add(5) = HEX_LUT[(c.b >> 4) as usize];
+        *p.add(6) = HEX_LUT[(c.b & 0xF) as usize];
+        buf.set_len(buf.len() + 7);
+    }
+}
+
+/// Stateful relative SVG `d="..."` command writer with raw-pointer emission & zero floating-point drift.
+pub struct PathWriter<'a> {
+    buf: &'a mut Vec<u8>,
+    pen_x2: i32,
+    pen_y2: i32,
+    sub_x2: i32,
+    sub_y2: i32,
+    last_cmd: u8,
+    has_subpath: bool,
+}
+
+impl<'a> PathWriter<'a> {
+    #[inline]
+    pub fn new(buf: &'a mut Vec<u8>) -> Self {
+        Self {
+            buf,
+            pen_x2: 0,
+            pen_y2: 0,
+            sub_x2: 0,
+            sub_y2: 0,
+            last_cmd: 0,
+            has_subpath: false,
+        }
+    }
+
+    #[inline(always)]
+    fn quant(v: f32) -> i32 {
+        (v * 2.0).round() as i32
+    }
+
+    #[inline(always)]
+    pub fn write_cmd(&mut self, cmd: PathCmd) {
+        // Reserve max command size (CubicTo = 1 + 6*14 = 85 bytes) once per command
+        if self.buf.capacity() - self.buf.len() < 96 {
+            self.buf.reserve(4096);
+        }
+        unsafe {
+            let base = self.buf.as_mut_ptr();
+            let mut ptr = base.add(self.buf.len());
+            match cmd {
+                PathCmd::MoveTo(x, y) => {
+                    let x2 = Self::quant(x);
+                    let y2 = Self::quant(y);
+                    if !self.has_subpath {
+                        *ptr = b'M';
+                        ptr = ptr.add(1);
+                        ptr = write_half_px_raw(ptr, x2, false);
+                        ptr = write_half_px_raw(ptr, y2, true);
+                        self.has_subpath = true;
+                        self.last_cmd = b'M';
+                    } else {
+                        let dx2 = x2 - self.pen_x2;
+                        let dy2 = y2 - self.pen_y2;
+                        *ptr = b'm';
+                        ptr = ptr.add(1);
+                        ptr = write_half_px_raw(ptr, dx2, false);
+                        ptr = write_half_px_raw(ptr, dy2, true);
+                        self.last_cmd = b'm';
+                    }
+                    self.pen_x2 = x2;
+                    self.pen_y2 = y2;
+                    self.sub_x2 = x2;
+                    self.sub_y2 = y2;
+                }
+                PathCmd::LineTo(x, y) => {
+                    let x2 = Self::quant(x);
+                    let y2 = Self::quant(y);
+                    let dx2 = x2 - self.pen_x2;
+                    let dy2 = y2 - self.pen_y2;
+                    if dx2 == 0 && dy2 == 0 {
+                        return;
+                    }
+                    if dy2 == 0 {
+                        if self.last_cmd != b'h' {
+                            *ptr = b'h';
+                            ptr = ptr.add(1);
+                            ptr = write_half_px_raw(ptr, dx2, false);
+                            self.last_cmd = b'h';
+                        } else {
+                            ptr = write_half_px_raw(ptr, dx2, true);
+                        }
+                    } else if dx2 == 0 {
+                        if self.last_cmd != b'v' {
+                            *ptr = b'v';
+                            ptr = ptr.add(1);
+                            ptr = write_half_px_raw(ptr, dy2, false);
+                            self.last_cmd = b'v';
+                        } else {
+                            ptr = write_half_px_raw(ptr, dy2, true);
+                        }
+                    } else {
+                        if self.last_cmd != b'l' && self.last_cmd != b'm' {
+                            *ptr = b'l';
+                            ptr = ptr.add(1);
+                            ptr = write_half_px_raw(ptr, dx2, false);
+                            ptr = write_half_px_raw(ptr, dy2, true);
+                            self.last_cmd = b'l';
+                        } else {
+                            ptr = write_half_px_raw(ptr, dx2, true);
+                            ptr = write_half_px_raw(ptr, dy2, true);
+                            self.last_cmd = b'l';
+                        }
+                    }
+                    self.pen_x2 = x2;
+                    self.pen_y2 = y2;
+                }
+                PathCmd::QuadTo(cx, cy, ex, ey) => {
+                    let cx2 = Self::quant(cx);
+                    let cy2 = Self::quant(cy);
+                    let ex2 = Self::quant(ex);
+                    let ey2 = Self::quant(ey);
+                    let dcx2 = cx2 - self.pen_x2;
+                    let dcy2 = cy2 - self.pen_y2;
+                    let dex2 = ex2 - self.pen_x2;
+                    let dey2 = ey2 - self.pen_y2;
+                    if dex2 == 0 && dey2 == 0 {
+                        return;
+                    }
+                    if self.last_cmd != b'q' {
+                        *ptr = b'q';
+                        ptr = ptr.add(1);
+                        ptr = write_half_px_raw(ptr, dcx2, false);
+                        self.last_cmd = b'q';
+                    } else {
+                        ptr = write_half_px_raw(ptr, dcx2, true);
+                    }
+                    ptr = write_half_px_raw(ptr, dcy2, true);
+                    ptr = write_half_px_raw(ptr, dex2, true);
+                    ptr = write_half_px_raw(ptr, dey2, true);
+                    self.pen_x2 = ex2;
+                    self.pen_y2 = ey2;
+                }
+                PathCmd::CubicTo(c1x, c1y, c2x, c2y, ex, ey) => {
+                    let c1x2 = Self::quant(c1x);
+                    let c1y2 = Self::quant(c1y);
+                    let c2x2 = Self::quant(c2x);
+                    let c2y2 = Self::quant(c2y);
+                    let ex2 = Self::quant(ex);
+                    let ey2 = Self::quant(ey);
+                    let dc1x2 = c1x2 - self.pen_x2;
+                    let dc1y2 = c1y2 - self.pen_y2;
+                    let dc2x2 = c2x2 - self.pen_x2;
+                    let dc2y2 = c2y2 - self.pen_y2;
+                    let dex2 = ex2 - self.pen_x2;
+                    let dey2 = ey2 - self.pen_y2;
+                    if dex2 == 0 && dey2 == 0 {
+                        return;
+                    }
+                    if self.last_cmd != b'c' {
+                        *ptr = b'c';
+                        ptr = ptr.add(1);
+                        ptr = write_half_px_raw(ptr, dc1x2, false);
+                        self.last_cmd = b'c';
+                    } else {
+                        ptr = write_half_px_raw(ptr, dc1x2, true);
+                    }
+                    ptr = write_half_px_raw(ptr, dc1y2, true);
+                    ptr = write_half_px_raw(ptr, dc2x2, true);
+                    ptr = write_half_px_raw(ptr, dc2y2, true);
+                    ptr = write_half_px_raw(ptr, dex2, true);
+                    ptr = write_half_px_raw(ptr, dey2, true);
+                    self.pen_x2 = ex2;
+                    self.pen_y2 = ey2;
+                }
+                PathCmd::Close => {
+                    *ptr = b'z';
+                    ptr = ptr.add(1);
+                    self.pen_x2 = self.sub_x2;
+                    self.pen_y2 = self.sub_y2;
+                    self.last_cmd = b'z';
+                }
+            }
+            self.buf.set_len(ptr.offset_from(base) as usize);
+        }
+    }
+}
+
+/// Assembles the complete SVG document from per-color pre-encoded `d="..."` buffers (< 5µs!).
+pub fn assemble_svg(
+    out: &mut Vec<u8>,
+    w: usize,
+    h: usize,
+    colors: &[Rgb],
+    dominant_color: usize,
+    color_paths: &[Vec<u8>],
+    render_mode: RenderMode,
+    skip_dominant_paths: bool,
+) {
+    out.clear();
+
+    // SVG header
+    out.extend_from_slice(b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ");
+    push_u32(out, w as u32);
+    out.push(b' ');
+    push_u32(out, h as u32);
+    out.extend_from_slice(b"\" width=\"");
+    push_u32(out, w as u32);
+    out.extend_from_slice(b"\" height=\"");
+    push_u32(out, h as u32);
+    out.extend_from_slice(b"\">");
+
+    // Full-bleed background rect
+    if render_mode == RenderMode::Wireframe {
+        out.extend_from_slice(b"<rect width=\"100%\" height=\"100%\" fill=\"#07090f\"/>");
+    } else if dominant_color < colors.len() {
+        out.extend_from_slice(b"<rect width=\"100%\" height=\"100%\" fill=\"");
+        push_hex_rgb(out, colors[dominant_color]);
+        out.extend_from_slice(b"\"/>");
+    }
+
+    // Emit each color's combined evenodd <path> element
+    for (c_idx, rgb) in colors.iter().enumerate() {
+        if skip_dominant_paths && c_idx == dominant_color && render_mode != RenderMode::Wireframe {
+            continue;
+        }
+        let d_bytes = &color_paths[c_idx];
+        if d_bytes.is_empty() {
+            continue;
+        }
+
+        match render_mode {
+            RenderMode::FillSeamFree => {
+                out.extend_from_slice(b"<path fill=\"");
+                push_hex_rgb(out, *rgb);
+                out.extend_from_slice(b"\" stroke=\"");
+                push_hex_rgb(out, *rgb);
+                out.extend_from_slice(
+                    b"\" stroke-width=\"1.4\" stroke-linejoin=\"bevel\" fill-rule=\"evenodd\" d=\"",
+                );
+            }
+            RenderMode::FillPure => {
+                out.extend_from_slice(b"<path fill=\"");
+                push_hex_rgb(out, *rgb);
+                out.extend_from_slice(b"\" fill-rule=\"evenodd\" d=\"");
+            }
+            RenderMode::Wireframe => {
+                out.extend_from_slice(b"<path fill=\"none\" stroke=\"");
+                // Boost dark colors slightly in wireframe mode so everything glows visibly
+                let boosted = Rgb::new(
+                    rgb.r.max(55),
+                    rgb.g.max(70),
+                    rgb.b.max(95),
+                );
+                push_hex_rgb(out, boosted);
+                out.extend_from_slice(
+                    b"\" stroke-width=\"1.1\" stroke-linejoin=\"round\" d=\"",
+                );
+            }
+            RenderMode::CelOutline => {
+                out.extend_from_slice(b"<path fill=\"");
+                push_hex_rgb(out, *rgb);
+                out.extend_from_slice(
+                    b"\" stroke=\"#11131a\" stroke-width=\"1.15\" stroke-linejoin=\"round\" fill-rule=\"evenodd\" d=\"",
+                );
+            }
+        }
+
+        out.extend_from_slice(d_bytes);
+        out.extend_from_slice(b"\"/>");
+    }
+
+    out.extend_from_slice(b"</svg>");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_svg_moveto_lineto_grammar() {
+        let mut buf = Vec::new();
+        {
+            let mut w = PathWriter::new(&mut buf);
+            w.write_cmd(PathCmd::MoveTo(10.0, 20.5));
+            w.write_cmd(PathCmd::LineTo(15.5, 25.0));
+            w.write_cmd(PathCmd::LineTo(20.0, 25.0));
+            w.write_cmd(PathCmd::Close);
+            w.write_cmd(PathCmd::MoveTo(30.0, 30.0));
+            w.write_cmd(PathCmd::LineTo(35.0, 35.0));
+            w.write_cmd(PathCmd::Close);
+        }
+        let s = std::str::from_utf8(&buf).unwrap();
+        // After uppercase M, relative lineto MUST emit explicit 'l' (never implicit absolute L!)
+        assert_eq!(s, "M10 20.5l5.5 4.5h4.5zm20 9.5 5 5z");
+    }
+}
+

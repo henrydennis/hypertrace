@@ -1,0 +1,11 @@
+/target
+*.mp4
+*.mov
+*.mkv
+*.ts
+*.m2ts
+*.webm
+sample_traced.svg
+.DS_Store
+*.swp
+*.orig
