@@ -313,6 +313,152 @@ impl GradientWorkspace {
         }
     }
 
+    /// Runs a single fast NEON-accelerated gentle Potts spatial relaxation pass on SOLID palette
+    /// labels (ZERO blind global layer merging!). Cleans up 1–2px quantization dither along smooth
+    /// gradient seams so downstream CCL + local multi-stop gradients see clean connected bands
+    /// while preserving thin borders (glass bevels, text, cel ink lines).
+    #[allow(clippy::too_many_arguments)]
+    pub fn relax_solid_labels(
+        &mut self,
+        src: &[u8],
+        src_w: usize,
+        src_h: usize,
+        src_stride: usize,
+        fmt: PixelFormat,
+        mirror: bool,
+        labels: &mut [u8],
+        w: usize,
+        h: usize,
+        colors: &[Rgb],
+        potts_lambda: i32,
+        pool: &FastPool,
+    ) {
+        let k = colors.len().min(MAX_COLORS);
+        self.set_solid(&colors[..k]);
+        if k < 4 || w < 4 || h < 4 {
+            return;
+        }
+        let stride = w + 2;
+        let padded_len = stride * (h + 2);
+        if self.tmp_labels.len() < padded_len {
+            self.tmp_labels.resize(padded_len, SENTINEL);
+        }
+        self.tmp_labels[..stride].fill(SENTINEL);
+        self.tmp_labels[(h + 1) * stride..(h + 2) * stride].fill(SENTINEL);
+
+        let mut evals = [EvalFillFast::from_layer(LayerFill::Solid(Rgb::new(0, 0, 0))); MAX_COLORS];
+        for c in 0..k {
+            evals[c] = EvalFillFast::from_layer(self.fills[c]);
+        }
+
+        let workers = pool.num_threads().min(MAX_SEED_BUCKETS).min(h.max(1));
+        let src_ptr = src.as_ptr() as usize;
+        let evals_ptr = evals.as_ptr() as usize;
+        let col_ptr = colors.as_ptr() as usize;
+        let in_ptr = labels.as_ptr() as usize;
+        let out_ptr = self.tmp_labels.as_mut_ptr() as usize;
+        let is_bgra = fmt == PixelFormat::Bgra;
+        let is_1x = src_w == w && src_h == h;
+        let scale_x_fp = ((src_w as u64) << 16) / (w.max(1) as u64);
+        let scale_y_fp = ((src_h as u64) << 16) / (h.max(1) as u64);
+
+        // Pass 1: Fused 1px Anti-Aliased Transition Snapping + Gentle Potts Spatial Relaxation!
+        // If a boundary pixel lies strictly on the RGB segment between two opposing neighbors
+        // (L != R or U != D), it is a 1px anti-aliased blur fringe (NOT a 1px text/ink stroke,
+        // where L == R!) and snaps cleanly to the closer side!
+        pool.parallel_for(workers, move |tid, tc| {
+            let y0 = (tid * h) / tc;
+            let y1 = ((tid + 1) * h) / tc;
+            let s_base = src_ptr as *const u8;
+            let ib = in_ptr as *const u8;
+            let ob = out_ptr as *mut u8;
+            let ev_base = evals_ptr as *const EvalFillFast;
+            let pal_base = col_ptr as *const Rgb;
+
+            for py in y0..y1 {
+                let row_off = (py + 1) * stride;
+                let s_up = unsafe { ib.add(py * stride) };
+                let s_mid = unsafe { ib.add(row_off) };
+                let s_dn = unsafe { ib.add((py + 2) * stride) };
+                let drow = unsafe { ob.add(row_off) };
+                unsafe {
+                    *drow = SENTINEL;
+                    *drow.add(w + 1) = SENTINEL;
+                }
+                let mut x = 1usize;
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    while x + 16 <= w + 1 {
+                        let c = vld1q_u8(s_mid.add(x));
+                        let n = vld1q_u8(s_up.add(x));
+                        let s = vld1q_u8(s_dn.add(x));
+                        let l = vld1q_u8(s_mid.add(x - 1));
+                        let r = vld1q_u8(s_mid.add(x + 1));
+                        let all_eq = vandq_u8(
+                            vandq_u8(vceqq_u8(c, n), vceqq_u8(c, s)),
+                            vandq_u8(vceqq_u8(c, l), vceqq_u8(c, r)),
+                        );
+                        if vminvq_u8(all_eq) == 0xFF {
+                            vst1q_u8(drow.add(x), c);
+                            x += 16;
+                            continue;
+                        }
+                        for j in 0..16 {
+                            let px = x + j;
+                            let snapped = aa_snap_px(
+                                s_up, s_mid, s_dn, px, py, w, src_w, src_h, src_stride, s_base,
+                                is_bgra, is_1x, mirror, scale_x_fp, scale_y_fp, k, pal_base,
+                            );
+                            *drow.add(px) = if snapped != SENTINEL {
+                                snapped
+                            } else {
+                                potts_relax_px(
+                                    s_up, s_mid, s_dn, px, py, w, src_w, src_h, src_stride, s_base,
+                                    is_bgra, is_1x, mirror, scale_x_fp, scale_y_fp, k, ev_base,
+                                    potts_lambda,
+                                )
+                            };
+                        }
+                        x += 16;
+                    }
+                }
+                while x <= w {
+                    unsafe {
+                        let snapped = aa_snap_px(
+                            s_up, s_mid, s_dn, x, py, w, src_w, src_h, src_stride, s_base, is_bgra,
+                            is_1x, mirror, scale_x_fp, scale_y_fp, k, pal_base,
+                        );
+                        *drow.add(x) = if snapped != SENTINEL {
+                            snapped
+                        } else {
+                            potts_relax_px(
+                                s_up, s_mid, s_dn, x, py, w, src_w, src_h, src_stride, s_base,
+                                is_bgra, is_1x, mirror, scale_x_fp, scale_y_fp, k, ev_base,
+                                potts_lambda,
+                            )
+                        };
+                    }
+                    x += 1;
+                }
+            }
+        });
+
+        let dst_ptr = labels.as_mut_ptr() as usize;
+        let tmp_ptr = self.tmp_labels.as_ptr() as usize;
+        pool.parallel_for(workers, move |tid, tc| {
+            let y0 = (tid * h) / tc;
+            let y1 = ((tid + 1) * h) / tc;
+            let sb = tmp_ptr as *const u8;
+            let db = dst_ptr as *mut u8;
+            for py in y0..y1 {
+                let off = (py + 1) * stride + 1;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(sb.add(off), db.add(off), w);
+                }
+            }
+        });
+    }
+
     /// Runs Gradient-Aware Region Merging (Linear + Radial) + Verified Multi-Stop Fitting +
     /// Perceptual Micro-Speckle Absorption BEFORE Contouring!
     #[allow(clippy::too_many_arguments)]
@@ -584,15 +730,15 @@ impl GradientWorkspace {
             }
 
             // Accuracy-preserving merge gates:
-            //   - Sharp edges (mean_jump > 20 L1 RGB) NEVER merge!
-            //   - Linear merge: combined 2-stop RMSE <= 7.2/channel (≈ 31+ dB PSNR!)
-            //   - Co-axial multi-stop merge: ultra-smooth seam (<= 10.5 L1), strong parallel 1D gradients
-            //   - Concentric radial merge: ultra-smooth seam (<= 14.0 L1) + nearly coincident centroids!
-            const MAX_SEAM_JUMP_LINEAR: f64 = 20.0;
-            const MAX_SEAM_JUMP_MULTISTOP: f64 = 10.5;
-            const MAX_SEAM_JUMP_RADIAL: f64 = 14.0;
-            const MAX_LINEAR_RMSE: f64 = 7.2;
-            const MAX_MULTISTOP_LIN_RMSE: f64 = 24.0;
+            //   - Sharp edges (mean_jump > 15 L1 RGB) NEVER merge!
+            //   - Linear merge: combined 2-stop RMSE <= 6.2/channel (≈ 32+ dB PSNR!)
+            //   - Co-axial multi-stop merge: ultra-smooth seam (<= 10.0 L1), strong parallel 1D gradients
+            //   - Concentric radial merge: ultra-smooth seam (<= 12.5 L1) + nearly coincident centroids!
+            const MAX_SEAM_JUMP_LINEAR: f64 = 15.0;
+            const MAX_SEAM_JUMP_MULTISTOP: f64 = 10.0;
+            const MAX_SEAM_JUMP_RADIAL: f64 = 12.5;
+            const MAX_LINEAR_RMSE: f64 = 6.2;
+            const MAX_MULTISTOP_LIN_RMSE: f64 = 22.0;
 
             loop {
                 let mut best_u = usize::MAX;
@@ -837,7 +983,7 @@ impl GradientWorkspace {
             });
 
             // Merge worker stop bins + VERIFY multi-stop RMSE (rollback any over-merged cluster!)
-            const MAX_VERIFIED_MULTISTOP_RMSE: f64 = 9.0;
+            const MAX_VERIFIED_MULTISTOP_RMSE: f64 = 7.2;
             for c in 0..k {
                 if !need_multistop[c] {
                     continue;
@@ -1894,6 +2040,112 @@ fn remap_potts_relax_and_rescan_seeds(
         }
     }
     best_c
+}
+
+/// Detects a 1px anti-aliased transition pixel sitting directly between two contrasting opposite
+/// neighbors (`L != R` or `U != D`) whose source RGB lies strictly along the RGB segment connecting
+/// those two neighbors. Never touches true 1px lines or fine text (where opposite neighbors match
+/// `L == R` or the stroke color is non-collinear)! Returns `SENTINEL` if not an AA fringe.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn aa_snap_px(
+    s_up: *const u8,
+    s_mid: *const u8,
+    s_dn: *const u8,
+    x: usize,
+    py: usize,
+    w: usize,
+    src_w: usize,
+    src_h: usize,
+    src_stride: usize,
+    s_base: *const u8,
+    is_bgra: bool,
+    is_1x: bool,
+    mirror: bool,
+    scale_x_fp: u64,
+    scale_y_fp: u64,
+    k: usize,
+    pal_base: *const Rgb,
+) -> u8 {
+    let c = *s_mid.add(x);
+    let l = *s_mid.add(x - 1);
+    let r = *s_mid.add(x + 1);
+    let u = *s_up.add(x);
+    let d = *s_dn.add(x);
+
+    let h_cand = l != c && r != c && l != r && (l as usize) < k && (r as usize) < k;
+    let v_cand = u != c && d != c && u != d && (u as usize) < k && (d as usize) < k;
+    if !h_cand && !v_cand {
+        return SENTINEL;
+    }
+
+    let px0 = x - 1;
+    let sy = if is_1x {
+        py
+    } else {
+        (((py as u64 * scale_y_fp) >> 16) as usize).min(src_h - 1)
+    };
+    let sx_i = if mirror { w - 1 - px0 } else { px0 };
+    let sx = if is_1x {
+        sx_i
+    } else {
+        (((sx_i as u64 * scale_x_fp) >> 16) as usize).min(src_w - 1)
+    };
+    let p = s_base.add(sy * src_stride + sx * 4);
+    let (pr, pg, pb) = if is_bgra {
+        (*p.add(2) as i32, *p.add(1) as i32, *p as i32)
+    } else {
+        (*p as i32, *p.add(1) as i32, *p.add(2) as i32)
+    };
+
+    let check_pair = |la: u8, lb: u8| -> u8 {
+        let ca = *pal_base.add(la as usize);
+        let cb = *pal_base.add(lb as usize);
+        let abr = cb.r as i32 - ca.r as i32;
+        let abg = cb.g as i32 - ca.g as i32;
+        let abb = cb.b as i32 - ca.b as i32;
+        let ab2 = abr * abr + abg * abg + abb * abb;
+        if ab2 < 600 {
+            return SENTINEL;
+        }
+        let apr = pr - ca.r as i32;
+        let apg = pg - ca.g as i32;
+        let apb = pb - ca.b as i32;
+        let dot = apr * abr + apg * abg + apb * abb;
+        if dot <= 0 || dot >= ab2 {
+            return SENTINEL;
+        }
+        let ap2 = apr * apr + apg * apg + apb * apb;
+        let bpr = pr - cb.r as i32;
+        let bpg = pg - cb.g as i32;
+        let bpb = pb - cb.b as i32;
+        let bp2 = bpr * bpr + bpg * bpg + bpb * bpb;
+        // Strict accuracy cap: NEVER snap a pixel by > ~19 RGB/channel (preserves thin dark
+        // window mullions, cel ink strokes, and fine pine needles while erasing AA fringes!)
+        if ap2.min(bp2) > 1050 {
+            return SENTINEL;
+        }
+        let perp2 = ap2 as i64 * ab2 as i64 - (dot as i64) * (dot as i64);
+        if perp2 <= 380i64 * (ab2 as i64) {
+            if ap2 <= bp2 { la } else { lb }
+        } else {
+            SENTINEL
+        }
+    };
+
+    if h_cand {
+        let s = check_pair(l, r);
+        if s != SENTINEL {
+            return s;
+        }
+    }
+    if v_cand {
+        let s = check_pair(u, d);
+        if s != SENTINEL {
+            return s;
+        }
+    }
+    SENTINEL
 }
 
 #[inline(always)]

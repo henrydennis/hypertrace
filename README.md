@@ -63,14 +63,14 @@ Reproduce on your machine in one command: `./target/release/hypertrace --batch e
 
 | Example Image (`1280×720`) | Category | `--preset compact` (`paths` · `SVG KB` · `% of PNG`) | SSIM / PSNR | Trace Time |
 |---|---|---|---:|---:|
-| [`01_logo_emblem.jpg`](examples/01_logo_emblem.jpg) | Geometric Logo | **`92 paths`** · **`11.5 KB`** (`8.0%` PNG · **80× fewer** vs fidelity) | **98.60%** / 31.6 dB | **4.5 ms** |
-| [`02_glass_ui_icon.jpg`](examples/02_glass_ui_icon.jpg) | Glossy 3D UI Icon | **`170 paths`** · **`26.5 KB`** (`10.5%` PNG · **21.6× fewer**) | **93.72%** / 29.4 dB | **4.8 ms** |
-| [`03_poster_canyon.jpg`](examples/03_poster_canyon.jpg) | Poster Illustration | **`930 paths`** · **`64.5 KB`** (`8.8%` PNG · **24.9× fewer**) | **92.35%** / 28.4 dB | **6.3 ms** |
-| [`04_anime_viaduct.jpg`](examples/04_anime_viaduct.jpg) | Cel Anime Scene | **`41,163 paths`** · **`667.2 KB`** (`55.1%` PNG · 3.8× smaller) | **81.96%** *(89.7% fidelity)* | **14.8 ms** |
-| [`05_product_camera.jpg`](examples/05_product_camera.jpg) | Studio Product Photo | **`1,600 paths`** · **`91.6 KB`** (`21.1%` PNG · **19.8× fewer**) | **91.61%** / 28.7 dB | **7.5 ms** |
-| [`06_portrait_studio.jpg`](examples/06_portrait_studio.jpg) | Editorial Portrait | **`961 paths`** · **`134.9 KB`** (`19.3%` PNG · **22.9× fewer**) | **89.20%** / 30.8 dB | **8.7 ms** |
-| [`07_architecture_museum.jpg`](examples/07_architecture_museum.jpg) | Modern Architecture | **`3,367 paths`** · **`141.8 KB`** (`21.0%` PNG · **7.1× fewer**) | **89.78%** / 27.5 dB | **8.3 ms** |
-| [`08_landscape_alpine.jpg`](examples/08_landscape_alpine.jpg) | Alpine Landscape | **`24,077 paths`** · **`582.1 KB`** (`51.3%` PNG · 5.4× smaller) | **83.81%** *(87.5% fidelity)* | **16.2 ms** |
+| [`01_logo_emblem.jpg`](examples/01_logo_emblem.jpg) | Geometric Logo | **`94 paths`** · **`14.0 KB`** (`9.7%` PNG · **78× fewer** vs fidelity) | **98.70%** / 32.4 dB | **3.0 ms** |
+| [`02_glass_ui_icon.jpg`](examples/02_glass_ui_icon.jpg) | Glossy 3D UI Icon | **`192 paths`** · **`48.2 KB`** (`19.1%` PNG · **19.1× fewer**) | **94.90%** / 33.3 dB | **6.9 ms** |
+| [`03_poster_canyon.jpg`](examples/03_poster_canyon.jpg) | Poster Illustration | **`701 paths`** · **`64.6 KB`** (`8.8%` PNG · **33.0× fewer**) | **92.56%** / 28.5 dB | **6.4 ms** |
+| [`04_anime_viaduct.jpg`](examples/04_anime_viaduct.jpg) | Cel Anime Scene | **`24,231 paths`** · **`473.9 KB`** (`39.1%` PNG · 5.4× smaller) | **80.88%** *(89.7% fidelity)* | **13.4 ms** |
+| [`05_product_camera.jpg`](examples/05_product_camera.jpg) | Studio Product Photo | **`2,256 paths`** · **`119.7 KB`** (`27.6%` PNG · **14.0× fewer**) | **91.98%** / 28.9 dB | **9.2 ms** |
+| [`06_portrait_studio.jpg`](examples/06_portrait_studio.jpg) | Editorial Portrait | **`1,577 paths`** · **`159.6 KB`** (`22.8%` PNG · **14.0× fewer**) | **89.60%** / 30.4 dB | **9.3 ms** |
+| [`07_architecture_museum.jpg`](examples/07_architecture_museum.jpg) | Modern Architecture | **`3,371 paths`** · **`154.0 KB`** (`22.9%` PNG · **7.1× fewer**) | **89.25%** / 27.1 dB | **8.4 ms** |
+| [`08_landscape_alpine.jpg`](examples/08_landscape_alpine.jpg) | Alpine Landscape | **`21,137 paths`** · **`562.1 KB`** (`49.6%` PNG · 5.6× smaller) | **84.45%** *(87.5% fidelity)* | **14.4 ms** |
 
 ---
 

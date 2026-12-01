@@ -406,10 +406,12 @@ fn run_static_trace(input: PathBuf, output: PathBuf, mut cfg: TracerConfig, num_
         1_000_000.0 / stats.total_us.max(1) as f64
     );
     println!(
-        "   Breakdown: prep={}µs | pal={}µs | quant={}µs | contour={}µs | curve+svg={}µs",
+        "   Breakdown: prep={}µs | pal={}µs | quant={}µs | grad={}µs | ccl={}µs | contour={}µs | curve+svg={}µs",
         stats.preprocess_us,
         stats.palette_us,
         stats.quantize_us,
+        stats.grad_us,
+        stats.ccl_us,
         stats.contour_us,
         stats.curve_svg_us
     );

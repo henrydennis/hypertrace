@@ -232,6 +232,8 @@ pub struct TraceStats {
     pub preprocess_us: u32,
     pub palette_us: u32,
     pub quantize_us: u32,
+    pub grad_us: u32,
+    pub ccl_us: u32,
     pub contour_us: u32,
     pub curve_svg_us: u32,
     pub total_us: u32,
@@ -608,9 +610,19 @@ impl TracerEngine {
                 (prep_us, q_us, c_us, dom, use_b)
             };
 
-        // Stage 4.5 (Optional): Gradient-Aware Region Merging + Multi-Stop OLS Fitting BEFORE Contouring!
-        // Collapses adjacent bands of smooth gradients into single merged objects, cutting contour count & time!
-        let dominant_color = if cfg.gradients && cfg.render_mode != RenderMode::Wireframe {
+        // Stage 4.5 (Optional): Global Gradient-Aware Region Merging + Multi-Stop OLS Fitting!
+        // When `blob_prune > 0` in Natural mode, we defer ALL gradient merging to Stage 4.75's
+        // spatially-connected CCL local multi-stop linear/radial promoter (`promote_local_gradients`)
+        // so disconnected subjects sharing a palette color (e.g. a dark icon border vs dark radial
+        // backdrop, or distant pine trees vs shadows) NEVER cross-bleed or over-merge!
+        let use_local_ccl_grads = cfg.blob_prune > 0
+            && cfg.color_style == ColorStyle::Natural
+            && cfg.render_mode != RenderMode::Wireframe;
+        let t_grad = Instant::now();
+        let dominant_color = if cfg.gradients
+            && cfg.render_mode != RenderMode::Wireframe
+            && !use_local_ccl_grads
+        {
             let active_mut: &mut [u8] = if use_labels_b {
                 &mut self.labels_b
             } else {
@@ -637,15 +649,42 @@ impl TracerEngine {
             } else {
                 dominant_color
             }
+        } else if cfg.gradients && use_local_ccl_grads {
+            // Gentle solid-palette Potts relaxation (lambda=420): denoises 1-2px quantization
+            // dithering along smooth gradient seams WITHOUT blind global layer merging or erasing
+            // thin borders (e.g. glass icon squircle edges / cel ink strokes)!
+            let active_mut: &mut [u8] = if use_labels_b {
+                &mut self.labels_b
+            } else {
+                &mut self.labels_a
+            };
+            self.grad_ws.relax_solid_labels(
+                src,
+                src_w,
+                src_h,
+                src_stride,
+                fmt,
+                cfg.mirror,
+                active_mut,
+                target_w,
+                target_h,
+                &self.palette.colors,
+                420,
+                &self.pool,
+            );
+            dominant_color
         } else {
             self.grad_ws.set_solid(&self.palette.colors);
             dominant_color
         };
+        let grad_us = t_grad.elapsed().as_micros() as u32;
 
         // Stage 4.75: Fast Run-Length CCL Importance Blob Absorption + Spatial Local Gradient Promotion!
         // Absorbs tiny/low-contrast regions into their nearest-color neighbor with ZERO holes,
         // and when gradients are enabled, merges adjacent smooth components into dedicated local
         // `<linearGradient>` layers (so disconnected regions like house + sign each get their own!).
+        let t_ccl = Instant::now();
+        let mut rescan_us = 0u32;
         let dominant_color = if cfg.blob_prune > 0
             && cfg.color_style != ColorStyle::InkSketch
             && cfg.render_mode != RenderMode::Wireframe
@@ -696,21 +735,26 @@ impl TracerEngine {
             } else {
                 0
             };
-            if absorbed > 0 || promoted > 0 {
+            if absorbed > 0 || promoted > 0 || (cfg.gradients && use_local_ccl_grads) {
+                let t_rescan = Instant::now();
                 let final_c = self.grad_ws.fills.len();
-                self.contour_ws.scan_seeds_parallel(
+                let dom = self.contour_ws.scan_seeds_parallel(
                     active_mut,
                     target_w,
                     target_h,
                     final_c,
                     &self.pool,
-                )
+                );
+                rescan_us = t_rescan.elapsed().as_micros() as u32;
+                dom
             } else {
                 dominant_color
             }
         } else {
             dominant_color
         };
+        let ccl_us = (t_ccl.elapsed().as_micros() as u32).saturating_sub(rescan_us);
+        let contour_us = contour_us.saturating_add(rescan_us);
 
         let active_labels: &[u8] = if use_labels_b {
             &self.labels_b
@@ -1029,6 +1073,8 @@ impl TracerEngine {
             preprocess_us,
             palette_us,
             quantize_us,
+            grad_us,
+            ccl_us,
             contour_us,
             curve_svg_us,
             total_us,
