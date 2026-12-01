@@ -1637,7 +1637,7 @@ fn remap_potts_relax_and_rescan_seeds(
                     let row = unsafe { lb.add((py + 1) * stride + 1) };
                     for x in 0..w {
                         unsafe {
-                            let c = *row.add(x) as usize;
+                            let c = (*row.add(x) as usize).min(MAX_COLORS - 1);
                             *row.add(x) = *remap_copy.get_unchecked(c);
                         }
                     }
@@ -1727,7 +1727,7 @@ fn remap_potts_relax_and_rescan_seeds(
                     *drow.add(w + 1) = SENTINEL;
                     if did_merge {
                         for x in 1..=w {
-                            let c = *srow.add(x) as usize;
+                            let c = (*srow.add(x) as usize).min(MAX_COLORS - 1);
                             *drow.add(x) = *remap_copy.get_unchecked(c);
                         }
                     } else {
@@ -1747,7 +1747,7 @@ fn remap_potts_relax_and_rescan_seeds(
                 let row = unsafe { lb.add((py + 1) * stride + 1) };
                 for x in 0..w {
                     unsafe {
-                        let c = *row.add(x) as usize;
+                        let c = (*row.add(x) as usize).min(MAX_COLORS - 1);
                         *row.add(x) = *remap_copy.get_unchecked(c);
                     }
                 }
@@ -1799,19 +1799,21 @@ fn remap_potts_relax_and_rescan_seeds(
                             vandq_u8(vceqq_u8(c, l), vceqq_u8(c, r)),
                         );
                         if vminvq_u8(all_eq) == 0xFF {
-                            vst1q_u8(drow.add(x), c);
                             let c0 = *s_mid.add(x);
                             let ci = c0 as usize;
-                            *bucket.counts.get_unchecked_mut(ci) += 16;
-                            if c0 != prev_out {
-                                bucket
-                                    .seeds
-                                    .get_unchecked_mut(ci)
-                                    .push(py_shifted | ((x - 1) as u32));
-                                prev_out = c0;
+                            if ci < MAX_COLORS {
+                                vst1q_u8(drow.add(x), c);
+                                *bucket.counts.get_unchecked_mut(ci) += 16;
+                                if c0 != prev_out {
+                                    bucket
+                                        .seeds
+                                        .get_unchecked_mut(ci)
+                                        .push(py_shifted | ((x - 1) as u32));
+                                    prev_out = c0;
+                                }
+                                x += 16;
+                                continue;
                             }
-                            x += 16;
-                            continue;
                         }
                         for j in 0..16 {
                             let px = x + j;
@@ -1819,15 +1821,16 @@ fn remap_potts_relax_and_rescan_seeds(
                                 s_up, s_mid, s_dn, px, py, w, src_w, src_h, src_stride, s_base, is_bgra,
                                 is_1x, mirror, scale_x_fp, scale_y_fp, k, ev_base, POTTS_LAMBDA,
                             );
-                            *drow.add(px) = out_v;
-                            let ci = out_v as usize;
+                            let safe_v = if (out_v as usize) < MAX_COLORS { out_v } else { 0 };
+                            *drow.add(px) = safe_v;
+                            let ci = safe_v as usize;
                             *bucket.counts.get_unchecked_mut(ci) += 1;
-                            if out_v != prev_out {
+                            if safe_v != prev_out {
                                 bucket
                                     .seeds
                                     .get_unchecked_mut(ci)
                                     .push(py_shifted | ((px - 1) as u32));
-                                prev_out = out_v;
+                                prev_out = safe_v;
                             }
                         }
                         x += 16;
@@ -1839,15 +1842,16 @@ fn remap_potts_relax_and_rescan_seeds(
                             s_up, s_mid, s_dn, x, py, w, src_w, src_h, src_stride, s_base, is_bgra,
                             is_1x, mirror, scale_x_fp, scale_y_fp, k, ev_base, POTTS_LAMBDA,
                         );
-                        *drow.add(x) = out_v;
-                        let ci = out_v as usize;
+                        let safe_v = if (out_v as usize) < MAX_COLORS { out_v } else { 0 };
+                        *drow.add(x) = safe_v;
+                        let ci = safe_v as usize;
                         *bucket.counts.get_unchecked_mut(ci) += 1;
-                        if out_v != prev_out {
+                        if safe_v != prev_out {
                             bucket
                                 .seeds
                                 .get_unchecked_mut(ci)
                                 .push(py_shifted | ((x - 1) as u32));
-                            prev_out = out_v;
+                            prev_out = safe_v;
                         }
                     }
                     x += 1;
@@ -1858,12 +1862,14 @@ fn remap_potts_relax_and_rescan_seeds(
                     unsafe {
                         let c = *row.add(px);
                         let ci = c as usize;
-                        *bucket.counts.get_unchecked_mut(ci) += 1;
-                        if c != *row.add(px).sub(1) {
-                            bucket
-                                .seeds
-                                .get_unchecked_mut(ci)
-                                .push(py_shifted | (px as u32));
+                        if ci < MAX_COLORS {
+                            *bucket.counts.get_unchecked_mut(ci) += 1;
+                            if c != *row.add(px).sub(1) {
+                                bucket
+                                    .seeds
+                                    .get_unchecked_mut(ci)
+                                    .push(py_shifted | (px as u32));
+                            }
                         }
                     }
                 }

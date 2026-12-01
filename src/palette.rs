@@ -216,6 +216,10 @@ impl PaletteEngine {
         if self.occupied_indices.is_empty() {
             self.colors.clear();
             self.colors.push(Rgb::new(0, 0, 0));
+            self.lut_dirty = true;
+            if build_lut {
+                self.ensure_lut(style, pool);
+            }
             return;
         }
 

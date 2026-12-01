@@ -1058,3 +1058,67 @@ fn round_cmd_int(cmd: PathCmd) -> PathCmd {
         PathCmd::Close => PathCmd::Close,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::camera::render_demo_frame;
+
+    #[test]
+    fn test_live_preset_switching_and_resize_no_oob() {
+        let mut engine = TracerEngine::new(8);
+        let (sw, sh) = (1280usize, 720usize);
+        let mut frame = vec![0u8; sw * sh * 4];
+
+        let mut crisp = TracerConfig::default();
+        crisp.target_width = 960;
+        crisp.num_colors = 14;
+        crisp.mirror = false;
+        crisp.temporal_smooth = true;
+
+        let mut compact = crisp;
+        compact.target_width = 1920;
+        compact.num_colors = 48;
+        compact.simplify_eps = 0.75;
+        compact.min_area_px = 3;
+        compact.blur_passes = 0;
+        compact.gradients = true;
+        compact.blob_prune = 600;
+        compact.integer_coords = true;
+
+        let mut ultramin = compact;
+        ultramin.num_colors = 32;
+        ultramin.simplify_eps = 1.4;
+        ultramin.min_area_px = 5;
+        ultramin.blur_passes = 1;
+        ultramin.blob_prune = 1800;
+
+        let mut fidelity = compact;
+        fidelity.num_colors = 64;
+        fidelity.simplify_eps = 0.35;
+        fidelity.min_area_px = 1;
+        fidelity.curve_mode = CurveMode::SmoothCubic;
+        fidelity.blob_prune = 0;
+        fidelity.integer_coords = false;
+
+        let presets = [crisp, compact, ultramin, fidelity, crisp, compact];
+        let mut t = 0.5f32;
+        for cfg in &presets {
+            for _ in 0..4 {
+                render_demo_frame(&mut frame, sw, sh, t);
+                t += 0.05;
+                let st = engine.trace_frame_ex(
+                    &frame,
+                    sw,
+                    sh,
+                    sw * 4,
+                    PixelFormat::Rgba,
+                    cfg,
+                    true,
+                    true,
+                );
+                assert!(st.width > 0 && st.height > 0);
+            }
+        }
+    }
+}

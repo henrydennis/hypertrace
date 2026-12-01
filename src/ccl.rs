@@ -56,6 +56,20 @@ impl CclWorkspace {
         }
     }
 
+    #[inline]
+    fn ensure_comp_vecs(&mut self, n_runs: usize) {
+        if self.comp_area.len() < n_runs {
+            self.comp_area.resize(n_runs, 0);
+            self.comp_sx.resize(n_runs, 0);
+            self.comp_sy.resize(n_runs, 0);
+            self.comp_label.resize(n_runs, 0);
+            self.comp_rgb.resize(n_runs, Rgb::new(0, 0, 0));
+            self.comp_best_nb.resize(n_runs, NO_ROOT);
+            self.comp_best_de2.resize(n_runs, u32::MAX);
+            self.comp_absorb_to.resize(n_runs, NO_ROOT);
+        }
+    }
+
     /// Runs distortion-budgeted rate-distortion nearest-color small-blob absorption directly on
     /// `labels`. Absorbs components in exact ascending `area * ssim_luma_de2` order up to
     /// `max_total_sse` (if > 0), guaranteeing bounded SSIM loss on ANY image complexity!
@@ -199,16 +213,7 @@ impl CclWorkspace {
         }
 
         // Flatten union-find roots + accumulate exact component areas & centroids
-        if self.comp_area.len() < n_runs {
-            self.comp_area.resize(n_runs, 0);
-            self.comp_sx.resize(n_runs, 0);
-            self.comp_sy.resize(n_runs, 0);
-            self.comp_label.resize(n_runs, 0);
-            self.comp_rgb.resize(n_runs, Rgb::new(0, 0, 0));
-            self.comp_best_nb.resize(n_runs, NO_ROOT);
-            self.comp_best_de2.resize(n_runs, u32::MAX);
-            self.comp_absorb_to.resize(n_runs, NO_ROOT);
-        }
+        self.ensure_comp_vecs(n_runs);
         self.comp_area[..n_runs].fill(0);
         self.comp_sx[..n_runs].fill(0);
         self.comp_sy[..n_runs].fill(0);
@@ -612,10 +617,7 @@ impl CclWorkspace {
         if n_runs <= 1 {
             return 0;
         }
-        if self.comp_area.len() < n_runs {
-            self.comp_area.resize(n_runs, 0);
-            self.comp_label.resize(n_runs, 0);
-        }
+        self.ensure_comp_vecs(n_runs);
         self.comp_area[..n_runs].fill(0);
         for i in 0..n_runs {
             let r = uf_find(&mut self.parent, i as u32);

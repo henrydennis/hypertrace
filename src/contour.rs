@@ -77,6 +77,10 @@ impl ParallelContourWorkspace {
     pub fn prepare(&mut self, w: usize, h: usize) {
         let needed = w * h;
         if self.visited.len() < needed {
+            let old_len = self.visited.len();
+            for slot in &self.visited[..old_len] {
+                slot.store(0, Ordering::Relaxed);
+            }
             self.visited.resize_with(needed, || AtomicU8::new(0));
             self.frame_gen = 1;
         } else {
