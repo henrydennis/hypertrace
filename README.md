@@ -13,8 +13,9 @@
 
 ## Highlights
 
-- **Sub-Millisecond Full-Color Vectorization**: Traces `320×180` in **45 µs** (`22,222 fps`), `1280×720` in **140 µs** (`7,143 fps`), `1920×1080` in **250 µs** (`4,000 fps`), and **4K UHD (`3840×2160`) in 742 µs (`1,348 fps` · 11.18 Gigapixels/sec)** on Apple M5 Pro.
-- **Gradient-Aware Object Reduction (`--gradients`, `--preset gradient`)**: Collapses adjacent smooth color bands into multi-stop `<linearGradient>` (2–5 stops) and concentric `<radialGradient>` objects BEFORE contouring via additive sufficient statistics, an `R²`/RMSE accuracy rollback guarantee, and 8-neighbor Gradient-Space Potts Relaxation — cutting vector objects by **2×–9×** (**-45% to -89% fewer paths**) at **equal or higher SSIM/PSNR** while running at **468 µs (`2,137 fps`) at 1080p**!
+- **Sub-Millisecond Full-Color Vectorization**: Traces `320×180` in **44 µs** (`22,727 fps`), `1280×720` in **134 µs** (`7,463 fps`), `1920×1080` in **261 µs** (`3,831 fps`), and **4K UHD (`3840×2160`) in 770 µs (`1,299 fps`)** on Apple M5 Pro.
+- **Ultra-Compact 90%+ SSIM Vectors (`--preset compact`)**: Combines distortion-budgeted run-length CCL rate-distortion blob absorption (`area × luma-weighted ΔRGB²`), spatial local-region `<linearGradient>` merging & promotion, 32×32 snake-ordered contour serialization, integer SVG coordinates (`--compact-coords`), `<g>` attribute hoisting, and automatic SVG `t`/`s` smooth-curve shorthands — achieving **92.8% SSIM in 1,092 paths (`15.7%` of PNG)** or **90.2% SSIM in 791 paths (`9.9%` of PNG — 114× fewer objects!)** on 2K photos, and **97.7% SSIM in 12 paths (`5.3%` of PNG)** on sunsets!
+- **Gradient-Aware Object Reduction (`--gradients`, `--preset gradient`)**: Collapses adjacent smooth color bands into multi-stop `<linearGradient>` (2–5 stops) and concentric `<radialGradient>` objects BEFORE contouring via additive sufficient statistics, an `R²`/RMSE accuracy rollback guarantee, and 8-neighbor Gradient-Space Potts Relaxation — running at **433 µs (`2,309 fps`) at 1080p**!
 - **Photorealistic 91–97% SSIM Vector Fidelity (`--preset fidelity`)**: Variance-minimizing Median-Cut + 3:4:2 perceptual L2 K-Means (up to **128 colors** via O(1) L1-resident 5-bit LUT), non-destructive isolated-speckle filtering, corner-preserving clamped staircase smoothing, zero-overshoot Catmull-Rom Cubic Beziers, and `eps`-adaptive bevel seam sealing.
 - **Zero External Rust Crates**: Pure Rust `std` + hand-tuned ARM64 NEON SIMD (with portable scalar fallback for Linux/x86_64) + native macOS `AVFoundation`, `ImageIO`, and `CoreGraphics` bridges. Compiles from scratch in ~4 seconds.
 - **Live GPU-Accelerated Vector Studio & OBS Hub**: Single-producer multi-subscriber server streaming binary vector frames at 60 FPS with credit/ack backpressure, live stream audio (`/audio.mp3`), zero-chrome OBS Browser Source (`/obs`), live H.264 MPEG-TS (`/stream.ts`), SSE (`/events`), and on-demand SVG snapshots (`/frame.svg`).
@@ -35,7 +36,7 @@ Reproduce speed on your machine with `RUSTFLAGS="-C target-cpu=native" cargo run
 | **640 × 360** (10-color Bezier SVG) | **72 µs** | **13,889 fps** | 3.20 Gpx/s · 11.6 KB SVG |
 | **1280 × 720** (HD 720p) | **148 µs** | **6,757 fps** | 6.23 Gpx/s · 20.0 KB SVG |
 | **1920 × 1080** (Full HD 1080p) | **250 µs** | **4,000 fps** | 8.29 Gpx/s · 25.4 KB SVG |
-| **1920 × 1080 Vector Gradients** (`--gradients`) | **468 µs** | **2,137 fps** | Merged `<linearGradient>` · **20.7 KB (-19%)** |
+| **1920 × 1080 Vector Gradients** (`--gradients`) | **433 µs** | **2,309 fps** | Merged `<linearGradient>` · **15.0 KB (-24%)** |
 | **3840 × 2160** (4K UHD) | **742 µs** | **1,348 fps** | **11.18 Gpx/s** · 40.0 KB SVG |
 | **640 × 360 Heavy Noise** *(1,657 paths, 10,217 nodes)* | **438 µs** | **2,283 fps** | 88.8 KB SVG |
 | **Live MacBook Pro Camera** *(1280×720 → 640×360)* | **366 µs best / 589 µs med** | **2,732 fps** | 607 paths · 35.8 KB SVG |
@@ -43,14 +44,15 @@ Reproduce speed on your machine with `RUSTFLAGS="-C target-cpu=native" cargo run
 | **Stdin → Stdout MPEG-TS Pipe** (`--stream - -`) | **152.1 fps end-to-end** | **H.264 VideoToolbox** | `960×540` `video/mp2t` |
 | **Batch Directory** (`--batch --preset sqip`) | **8,182 images/sec** | — | 200 imgs in `24 ms` + JSON manifest |
 
-### Visual Fidelity & Gradient Object Reduction (Measured via `ffmpeg` SSIM & PSNR)
+### Visual Fidelity, Object Reduction & Compact Size (`--preset compact` / `--gradients`)
 
-| Test Scene | Solid Fill Baseline | **Gradient-Merged (`--gradients`)** | Object Reduction & Accuracy |
+| Test Scene *(Original Lossless PNG)* | Solid Fill Baseline (`K=64`) | **Compact Mode (`--preset compact`)** | Object Reduction · % of PNG · SSIM |
 |---|---|---|---|
-| **960×540 Sunset** *(sky + sun + sea)* | `K=64`: 94.90% SSIM · 34.76 dB · `108 paths` (`103.4 KB`) | **`K=32`: 97.39% SSIM · 34.74 dB · `20 paths` (`24.8 KB`)** | **5.4× fewer objects** · **+2.49% SSIM** · 4.2× smaller |
-| **960×540 Sunset** *(ultra-compact)* | `K=64`: 94.90% SSIM · `108 paths` (`103.4 KB`) | **`K=64`: 97.79% SSIM · `12 paths` (`23.5 KB`)** | **9.0× fewer objects** · **+2.89% SSIM** |
-| **960×540 HD Beach** *(text + foliage)* | `K=32`: 91.54% SSIM · 27.37 dB · `39,006 paths` | **`K=64`: 91.96% SSIM · 28.67 dB · `34,893 paths`** | **-45% vs K=64 solid** (`63.8K→34.9K`) · **+1.30 dB vs K=32** |
-| **2000×1144 2K Pizza** *(organic shading)* | `K=32`: 96.78% SSIM · 37.66 dB · `43,398 paths` | **`K=64`: 96.84% SSIM · 38.39 dB · `38,175 paths`** | **2.37× fewer vs K=64 solid** (`90.4K→38.2K`) · **+0.73 dB vs K=32** |
+| **960×540 Sunset** *(73.5 KB PNG)* | `108 paths` · `103.4 KB` (`141%`) · `94.90%` | **`12 paths` · `3.9 KB` (`5.3%` PNG / `2.6%` SVGZ)** | **9.0× fewer objects** · **26.5× smaller** · **97.70% SSIM** |
+| **2000×1144 2K Pizza** *(1,135 KB PNG)* | `90,393 paths` · `~4,200 KB` (`370%`) · `96.8%` | **`1,092 paths` · `178.0 KB` (`15.7%` PNG)** | **82.8× fewer objects** · **< 16% PNG** · **92.77% SSIM** |
+| **2000×1144 2K Pizza** *(90% floor tune)* | `90,393 paths` · `~4,200 KB` (`370%`) · `96.8%` | **`791 paths` · `112.5 KB` (`9.9%` PNG / `4.0%` SVGZ)** | **114.3× fewer objects** · **< 10% PNG** · **90.23% SSIM** |
+| **960×540 HD Beach** *(557 KB PNG, fine text)* | `63,811 paths` · `1,914 KB` (`343%`) · `93.37%` | **`16,011 paths` · `388.6 KB` (`69.7%` PNG / `22%` SVGZ)** *(strict 90%)* | **4.0× fewer objects** · **4.9× smaller** · **90.35% SSIM** |
+| **960×540 HD Beach** *(default `--preset compact`)* | `63,811 paths` · `1,914 KB` (`343%`) · `93.37%` | **`9,669 paths` · `238.7 KB` (`42.8%` PNG / `14.7%` SVGZ)** | **6.6× fewer objects** · **8.0× smaller** · **87.30% SSIM** |
 
 ---
 
@@ -132,8 +134,9 @@ cat input.ts | ./target/release/hypertrace --stream - - --width 640 --out-width 
 # Batch vectorize a folder into tiny SQIP placeholders + manifest.json (with data:image/svg+xml URIs)
 ./target/release/hypertrace --batch ./photos ./out_svgs --preset sqip --manifest ./manifest.json
 
-# Built-in presets: sqip | logo | photo | fidelity | gradient | ink | plotter
+# Built-in presets: sqip | logo | photo | fidelity | gradient | compact | ink | plotter
 ./target/release/hypertrace --batch ./icons ./svg_icons --preset logo
+./target/release/hypertrace --batch ./photos ./compact_svgs --preset compact
 ./target/release/hypertrace --batch ./photos ./fidelity_svgs --preset fidelity
 ./target/release/hypertrace --batch ./photos ./grad_svgs --preset gradient
 ./target/release/hypertrace --batch ./sketches ./plotter_svgs --preset plotter

@@ -252,15 +252,31 @@ where
             emit(PathCmd::Close);
             m
         }
-        CurveMode::SmoothQuad => emit_smooth_quadratic(
-            &scratch.simp,
-            img_w,
-            img_h,
-            touches_border,
-            corner_deg,
-            &mut scratch.corners,
-            emit,
-        ),
+        CurveMode::SmoothQuad => {
+            if m <= 6 {
+                // Tiny 3–6 vertex simplified shapes (1–4px details, crisp rectangles, micro-text)
+                // render BOTH sharper (higher SSIM, zero corner shrinkage!) AND 20–35% smaller as
+                // exact `h`/`v`/`l` polygons than Quadratic Beziers!
+                let p0 = scratch.simp[0];
+                emit(PathCmd::MoveTo(p0.x, p0.y));
+                for i in 1..m {
+                    let p = scratch.simp[i];
+                    emit(PathCmd::LineTo(p.x, p.y));
+                }
+                emit(PathCmd::Close);
+                m
+            } else {
+                emit_smooth_quadratic(
+                    &scratch.simp,
+                    img_w,
+                    img_h,
+                    touches_border,
+                    corner_deg,
+                    &mut scratch.corners,
+                    emit,
+                )
+            }
+        }
         CurveMode::SmoothCubic => emit_smooth_cubic(
             &scratch.simp,
             img_w,

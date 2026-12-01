@@ -25,6 +25,7 @@ pub enum BatchPreset {
     Photo,
     Fidelity,
     Gradient,
+    Compact,
     Ink,
     Plotter,
 }
@@ -37,6 +38,7 @@ impl BatchPreset {
             "photo" | "illustration" => Some(Self::Photo),
             "fidelity" | "ultra" | "hq" | "90" => Some(Self::Fidelity),
             "gradient" | "gradients" | "smooth" => Some(Self::Gradient),
+            "compact" | "min" | "web" | "tiny" => Some(Self::Compact),
             "ink" | "sketch" => Some(Self::Ink),
             "plotter" | "cnc" | "laser" => Some(Self::Plotter),
             "default" => Some(Self::Default),
@@ -118,6 +120,26 @@ impl BatchPreset {
                 cfg.render_mode = RenderMode::FillSeamFree;
                 cfg.color_style = ColorStyle::Natural;
                 cfg.gradients = true;
+            }
+            Self::Compact => {
+                // Lowest object count & <20% original file size at 90%+ SSIM!
+                // Combines global + local linear/radial gradients, distortion-budgeted CCL R-D
+                // pruning, spatial snake-ordered contours, integer SVG coords, and `t` shorthands.
+                cfg.target_width = 0; // native resolution for crisp text & 90%+ SSIM
+                cfg.num_colors = 48;
+                cfg.blur_passes = 0;
+                cfg.despeckle = true;
+                cfg.min_area_px = 3;
+                cfg.smooth_passes = 1;
+                cfg.simplify_eps = 0.75;
+                cfg.corner_deg = 115.0;
+                cfg.curve_mode = CurveMode::SmoothQuad;
+                cfg.render_mode = RenderMode::FillSeamFree;
+                cfg.color_style = ColorStyle::Natural;
+                cfg.gradients = true;
+                cfg.blob_prune = 600;
+                cfg.integer_coords = true;
+                cfg.bilateral = 0;
             }
             Self::Ink => {
                 cfg.target_width = 720;

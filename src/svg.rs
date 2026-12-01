@@ -157,34 +157,52 @@ pub fn push_hex_rgb(buf: &mut Vec<u8>, c: Rgb) {
     }
 }
 
-/// Stateful relative SVG `d="..."` command writer with raw-pointer emission & zero floating-point drift.
+/// Stateful relative SVG `d="..."` command writer with raw-pointer emission,
+/// automatic `t`/`s` smooth-Bezier reflection shorthands, optional integer-pixel quantization,
+/// and zero floating-point drift!
 pub struct PathWriter<'a> {
     buf: &'a mut Vec<u8>,
     pen_x2: i32,
     pen_y2: i32,
     sub_x2: i32,
     sub_y2: i32,
+    prev_cp_x2: i32,
+    prev_cp_y2: i32,
     last_cmd: u8,
     has_subpath: bool,
+    integer_coords: bool,
 }
 
 impl<'a> PathWriter<'a> {
+    #[allow(dead_code)]
     #[inline]
     pub fn new(buf: &'a mut Vec<u8>) -> Self {
+        Self::new_with_precision(buf, false)
+    }
+
+    #[inline]
+    pub fn new_with_precision(buf: &'a mut Vec<u8>, integer_coords: bool) -> Self {
         Self {
             buf,
             pen_x2: 0,
             pen_y2: 0,
             sub_x2: 0,
             sub_y2: 0,
+            prev_cp_x2: 0,
+            prev_cp_y2: 0,
             last_cmd: 0,
             has_subpath: false,
+            integer_coords,
         }
     }
 
     #[inline(always)]
-    fn quant(v: f32) -> i32 {
-        (v * 2.0).round() as i32
+    fn quant(&self, v: f32) -> i32 {
+        if self.integer_coords {
+            (v.round() as i32) * 2
+        } else {
+            (v * 2.0).round() as i32
+        }
     }
 
     #[inline(always)]
@@ -198,8 +216,8 @@ impl<'a> PathWriter<'a> {
             let mut ptr = base.add(self.buf.len());
             match cmd {
                 PathCmd::MoveTo(x, y) => {
-                    let x2 = Self::quant(x);
-                    let y2 = Self::quant(y);
+                    let x2 = self.quant(x);
+                    let y2 = self.quant(y);
                     if !self.has_subpath {
                         *ptr = b'M';
                         ptr = ptr.add(1);
@@ -222,8 +240,8 @@ impl<'a> PathWriter<'a> {
                     self.sub_y2 = y2;
                 }
                 PathCmd::LineTo(x, y) => {
-                    let x2 = Self::quant(x);
-                    let y2 = Self::quant(y);
+                    let x2 = self.quant(x);
+                    let y2 = self.quant(y);
                     let dx2 = x2 - self.pen_x2;
                     let dy2 = y2 - self.pen_y2;
                     if dx2 == 0 && dy2 == 0 {
@@ -264,60 +282,108 @@ impl<'a> PathWriter<'a> {
                     self.pen_y2 = y2;
                 }
                 PathCmd::QuadTo(cx, cy, ex, ey) => {
-                    let cx2 = Self::quant(cx);
-                    let cy2 = Self::quant(cy);
-                    let ex2 = Self::quant(ex);
-                    let ey2 = Self::quant(ey);
-                    let dcx2 = cx2 - self.pen_x2;
-                    let dcy2 = cy2 - self.pen_y2;
+                    let cx2 = self.quant(cx);
+                    let cy2 = self.quant(cy);
+                    let ex2 = self.quant(ex);
+                    let ey2 = self.quant(ey);
                     let dex2 = ex2 - self.pen_x2;
                     let dey2 = ey2 - self.pen_y2;
                     if dex2 == 0 && dey2 == 0 {
                         return;
                     }
-                    if self.last_cmd != b'q' {
-                        *ptr = b'q';
-                        ptr = ptr.add(1);
-                        ptr = write_half_px_raw(ptr, dcx2, false);
-                        self.last_cmd = b'q';
+                    // Smooth quadratic shorthand `t dx dy` (2 numbers instead of 4!) whenever
+                    // the previous command was `q`/`t` and its reflected control point matches `cx, cy`!
+                    let tol = if self.integer_coords { 2 } else { 1 };
+                    let can_t = (self.last_cmd == b'q' || self.last_cmd == b't') && {
+                        let rx2 = 2 * self.pen_x2 - self.prev_cp_x2;
+                        let ry2 = 2 * self.pen_y2 - self.prev_cp_y2;
+                        (cx2 - rx2).abs() <= tol && (cy2 - ry2).abs() <= tol
+                    };
+                    if can_t {
+                        let rx2 = 2 * self.pen_x2 - self.prev_cp_x2;
+                        let ry2 = 2 * self.pen_y2 - self.prev_cp_y2;
+                        if self.last_cmd != b't' {
+                            *ptr = b't';
+                            ptr = ptr.add(1);
+                            ptr = write_half_px_raw(ptr, dex2, false);
+                            self.last_cmd = b't';
+                        } else {
+                            ptr = write_half_px_raw(ptr, dex2, true);
+                        }
+                        ptr = write_half_px_raw(ptr, dey2, true);
+                        self.prev_cp_x2 = rx2;
+                        self.prev_cp_y2 = ry2;
                     } else {
-                        ptr = write_half_px_raw(ptr, dcx2, true);
+                        let dcx2 = cx2 - self.pen_x2;
+                        let dcy2 = cy2 - self.pen_y2;
+                        if self.last_cmd != b'q' {
+                            *ptr = b'q';
+                            ptr = ptr.add(1);
+                            ptr = write_half_px_raw(ptr, dcx2, false);
+                            self.last_cmd = b'q';
+                        } else {
+                            ptr = write_half_px_raw(ptr, dcx2, true);
+                        }
+                        ptr = write_half_px_raw(ptr, dcy2, true);
+                        ptr = write_half_px_raw(ptr, dex2, true);
+                        ptr = write_half_px_raw(ptr, dey2, true);
+                        self.prev_cp_x2 = cx2;
+                        self.prev_cp_y2 = cy2;
                     }
-                    ptr = write_half_px_raw(ptr, dcy2, true);
-                    ptr = write_half_px_raw(ptr, dex2, true);
-                    ptr = write_half_px_raw(ptr, dey2, true);
                     self.pen_x2 = ex2;
                     self.pen_y2 = ey2;
                 }
                 PathCmd::CubicTo(c1x, c1y, c2x, c2y, ex, ey) => {
-                    let c1x2 = Self::quant(c1x);
-                    let c1y2 = Self::quant(c1y);
-                    let c2x2 = Self::quant(c2x);
-                    let c2y2 = Self::quant(c2y);
-                    let ex2 = Self::quant(ex);
-                    let ey2 = Self::quant(ey);
-                    let dc1x2 = c1x2 - self.pen_x2;
-                    let dc1y2 = c1y2 - self.pen_y2;
-                    let dc2x2 = c2x2 - self.pen_x2;
-                    let dc2y2 = c2y2 - self.pen_y2;
+                    let c1x2 = self.quant(c1x);
+                    let c1y2 = self.quant(c1y);
+                    let c2x2 = self.quant(c2x);
+                    let c2y2 = self.quant(c2y);
+                    let ex2 = self.quant(ex);
+                    let ey2 = self.quant(ey);
                     let dex2 = ex2 - self.pen_x2;
                     let dey2 = ey2 - self.pen_y2;
                     if dex2 == 0 && dey2 == 0 {
                         return;
                     }
-                    if self.last_cmd != b'c' {
-                        *ptr = b'c';
-                        ptr = ptr.add(1);
-                        ptr = write_half_px_raw(ptr, dc1x2, false);
-                        self.last_cmd = b'c';
+                    let dc2x2 = c2x2 - self.pen_x2;
+                    let dc2y2 = c2y2 - self.pen_y2;
+                    let tol = if self.integer_coords { 2 } else { 1 };
+                    let can_s = (self.last_cmd == b'c' || self.last_cmd == b's') && {
+                        let rx2 = 2 * self.pen_x2 - self.prev_cp_x2;
+                        let ry2 = 2 * self.pen_y2 - self.prev_cp_y2;
+                        (c1x2 - rx2).abs() <= tol && (c1y2 - ry2).abs() <= tol
+                    };
+                    if can_s {
+                        if self.last_cmd != b's' {
+                            *ptr = b's';
+                            ptr = ptr.add(1);
+                            ptr = write_half_px_raw(ptr, dc2x2, false);
+                            self.last_cmd = b's';
+                        } else {
+                            ptr = write_half_px_raw(ptr, dc2x2, true);
+                        }
+                        ptr = write_half_px_raw(ptr, dc2y2, true);
+                        ptr = write_half_px_raw(ptr, dex2, true);
+                        ptr = write_half_px_raw(ptr, dey2, true);
                     } else {
-                        ptr = write_half_px_raw(ptr, dc1x2, true);
+                        let dc1x2 = c1x2 - self.pen_x2;
+                        let dc1y2 = c1y2 - self.pen_y2;
+                        if self.last_cmd != b'c' {
+                            *ptr = b'c';
+                            ptr = ptr.add(1);
+                            ptr = write_half_px_raw(ptr, dc1x2, false);
+                            self.last_cmd = b'c';
+                        } else {
+                            ptr = write_half_px_raw(ptr, dc1x2, true);
+                        }
+                        ptr = write_half_px_raw(ptr, dc1y2, true);
+                        ptr = write_half_px_raw(ptr, dc2x2, true);
+                        ptr = write_half_px_raw(ptr, dc2y2, true);
+                        ptr = write_half_px_raw(ptr, dex2, true);
+                        ptr = write_half_px_raw(ptr, dey2, true);
                     }
-                    ptr = write_half_px_raw(ptr, dc1y2, true);
-                    ptr = write_half_px_raw(ptr, dc2x2, true);
-                    ptr = write_half_px_raw(ptr, dc2y2, true);
-                    ptr = write_half_px_raw(ptr, dex2, true);
-                    ptr = write_half_px_raw(ptr, dey2, true);
+                    self.prev_cp_x2 = c2x2;
+                    self.prev_cp_y2 = c2y2;
                     self.pen_x2 = ex2;
                     self.pen_y2 = ey2;
                 }
@@ -415,8 +481,15 @@ pub fn assemble_svg(
                     let ns = (g.num_stops as usize).min(g.stops.len());
                     for s in &g.stops[..ns] {
                         out.extend_from_slice(b"<stop offset=\"");
-                        push_u32(out, s.offset_pct as u32);
-                        out.extend_from_slice(b"%\" stop-color=\"");
+                        if s.offset_pct == 0 {
+                            out.push(b'0');
+                        } else if s.offset_pct == 100 {
+                            out.push(b'1');
+                        } else {
+                            push_u32(out, s.offset_pct as u32);
+                            out.push(b'%');
+                        }
+                        out.extend_from_slice(b"\" stop-color=\"");
                         push_hex_rgb(out, s.rgb);
                         out.extend_from_slice(b"\"/>");
                     }
@@ -439,8 +512,15 @@ pub fn assemble_svg(
                     let ns = (g.num_stops as usize).min(g.stops.len());
                     for s in &g.stops[..ns] {
                         out.extend_from_slice(b"<stop offset=\"");
-                        push_u32(out, s.offset_pct as u32);
-                        out.extend_from_slice(b"%\" stop-color=\"");
+                        if s.offset_pct == 0 {
+                            out.push(b'0');
+                        } else if s.offset_pct == 100 {
+                            out.push(b'1');
+                        } else {
+                            push_u32(out, s.offset_pct as u32);
+                            out.push(b'%');
+                        }
+                        out.extend_from_slice(b"\" stop-color=\"");
                         push_hex_rgb(out, s.rgb);
                         out.extend_from_slice(b"\"/>");
                     }
@@ -464,6 +544,28 @@ pub fn assemble_svg(
             LayerFill::Linear(_) | LayerFill::Radial(_) => push_grad_ref(out, dominant_color),
         }
         out.extend_from_slice(b"\"/>");
+    }
+
+    // Wrap layer paths in a single shared <g ...> to avoid repeating identical attributes per layer
+    let has_group = matches!(
+        render_mode,
+        RenderMode::FillSeamFree | RenderMode::FillPure | RenderMode::Wireframe | RenderMode::CelOutline
+    );
+    match render_mode {
+        RenderMode::FillSeamFree => {
+            out.extend_from_slice(b"<g fill-rule=\"evenodd\" stroke-linejoin=\"bevel\" stroke-width=\"");
+            out.extend_from_slice(sw_bytes);
+            out.extend_from_slice(b"\">");
+        }
+        RenderMode::FillPure => {
+            out.extend_from_slice(b"<g fill-rule=\"evenodd\">");
+        }
+        RenderMode::Wireframe => {
+            out.extend_from_slice(b"<g fill=\"none\" stroke-width=\"1.1\" stroke-linejoin=\"round\">");
+        }
+        RenderMode::CelOutline => {
+            out.extend_from_slice(b"<g fill-rule=\"evenodd\" stroke=\"#11131a\" stroke-width=\"1.15\" stroke-linejoin=\"round\">");
+        }
     }
 
     // Emit each color's combined evenodd <path> element
@@ -491,11 +593,7 @@ pub fn assemble_svg(
                         push_grad_ref(out, c_idx);
                     }
                 }
-                out.extend_from_slice(b"\" stroke-width=\"");
-                out.extend_from_slice(sw_bytes);
-                out.extend_from_slice(
-                    b"\" stroke-linejoin=\"bevel\" fill-rule=\"evenodd\" d=\"",
-                );
+                out.extend_from_slice(b"\" d=\"");
             }
             RenderMode::FillPure => {
                 out.extend_from_slice(b"<path fill=\"");
@@ -503,11 +601,11 @@ pub fn assemble_svg(
                     LayerFill::Solid(rgb) => push_hex_rgb(out, rgb),
                     LayerFill::Linear(_) | LayerFill::Radial(_) => push_grad_ref(out, c_idx),
                 }
-                out.extend_from_slice(b"\" fill-rule=\"evenodd\" d=\"");
+                out.extend_from_slice(b"\" d=\"");
             }
             RenderMode::Wireframe => {
                 let rgb = fill.primary_rgb();
-                out.extend_from_slice(b"<path fill=\"none\" stroke=\"");
+                out.extend_from_slice(b"<path stroke=\"");
                 // Boost dark colors slightly in wireframe mode so everything glows visibly
                 let boosted = Rgb::new(
                     rgb.r.max(55),
@@ -515,9 +613,7 @@ pub fn assemble_svg(
                     rgb.b.max(95),
                 );
                 push_hex_rgb(out, boosted);
-                out.extend_from_slice(
-                    b"\" stroke-width=\"1.1\" stroke-linejoin=\"round\" d=\"",
-                );
+                out.extend_from_slice(b"\" d=\"");
             }
             RenderMode::CelOutline => {
                 out.extend_from_slice(b"<path fill=\"");
@@ -525,9 +621,7 @@ pub fn assemble_svg(
                     LayerFill::Solid(rgb) => push_hex_rgb(out, rgb),
                     LayerFill::Linear(_) | LayerFill::Radial(_) => push_grad_ref(out, c_idx),
                 }
-                out.extend_from_slice(
-                    b"\" stroke=\"#11131a\" stroke-width=\"1.15\" stroke-linejoin=\"round\" fill-rule=\"evenodd\" d=\"",
-                );
+                out.extend_from_slice(b"\" d=\"");
             }
         }
 
@@ -535,6 +629,9 @@ pub fn assemble_svg(
         out.extend_from_slice(b"\"/>");
     }
 
+    if has_group {
+        out.extend_from_slice(b"</g>");
+    }
     out.extend_from_slice(b"</svg>");
 }
 
@@ -558,6 +655,23 @@ mod tests {
         let s = std::str::from_utf8(&buf).unwrap();
         // After uppercase M, relative lineto MUST emit explicit 'l' (never implicit absolute L!)
         assert_eq!(s, "M10 20.5l5.5 4.5h4.5zm20 9.5 5 5z");
+    }
+
+    #[test]
+    fn test_svg_smooth_quad_shorthand_t() {
+        let mut buf = Vec::new();
+        {
+            let mut w = PathWriter::new(&mut buf);
+            // Smooth quadratic B-spline: p0=(10,0), p1=(20,10), p2=(30,0)
+            // Start M(5,0) -> QuadTo(cp=(10,0), end=(15,5)) -> QuadTo(cp=(20,10), end=(25,5))
+            // Reflection of (10,0) across (15,5) is EXACTLY (20,10) -> MUST emit compact `t10 0`!
+            w.write_cmd(PathCmd::MoveTo(5.0, 0.0));
+            w.write_cmd(PathCmd::QuadTo(10.0, 0.0, 15.0, 5.0));
+            w.write_cmd(PathCmd::QuadTo(20.0, 10.0, 25.0, 5.0));
+            w.write_cmd(PathCmd::Close);
+        }
+        let s = std::str::from_utf8(&buf).unwrap();
+        assert_eq!(s, "M5 0q5 0 10 5t10 0z");
     }
 }
 

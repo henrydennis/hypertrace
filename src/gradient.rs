@@ -81,6 +81,64 @@ impl LayerFill {
             Self::Radial(g) => g.primary_rgb(),
         }
     }
+
+    /// Evaluates the exact RGB color of a Solid, LinearGradient, or RadialGradient at `(x, y)`.
+    #[inline]
+    pub fn eval_rgb(self, x: f32, y: f32) -> Rgb {
+        match self {
+            Self::Solid(c) => c,
+            Self::Linear(g) => {
+                let dx = g.x2 - g.x1;
+                let dy = g.y2 - g.y1;
+                let d2 = dx * dx + dy * dy;
+                let t = if d2 > 1e-3 {
+                    (((x - g.x1) * dx + (y - g.y1) * dy) / d2).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                sample_stops(&g.stops[..(g.num_stops as usize).clamp(1, MAX_GRAD_STOPS)], t)
+            }
+            Self::Radial(g) => {
+                let dx = x - g.cx;
+                let dy = y - g.cy;
+                let t = if g.r > 1e-3 {
+                    ((dx * dx + dy * dy).sqrt() / g.r).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                sample_stops(&g.stops[..(g.num_stops as usize).clamp(1, MAX_GRAD_STOPS)], t)
+            }
+        }
+    }
+}
+
+#[inline]
+fn sample_stops(stops: &[GradStop], t: f32) -> Rgb {
+    let n = stops.len();
+    if n == 1 {
+        return stops[0].rgb;
+    }
+    let tp = t * 100.0;
+    if tp <= stops[0].offset_pct as f32 {
+        return stops[0].rgb;
+    }
+    if tp >= stops[n - 1].offset_pct as f32 {
+        return stops[n - 1].rgb;
+    }
+    for i in 0..(n - 1) {
+        let a = stops[i];
+        let b = stops[i + 1];
+        if tp <= b.offset_pct as f32 {
+            let span = (b.offset_pct as f32 - a.offset_pct as f32).max(1e-3);
+            let f = ((tp - a.offset_pct as f32) / span).clamp(0.0, 1.0);
+            return Rgb::new(
+                (a.rgb.r as f32 + (b.rgb.r as f32 - a.rgb.r as f32) * f + 0.5) as u8,
+                (a.rgb.g as f32 + (b.rgb.g as f32 - a.rgb.g as f32) * f + 0.5) as u8,
+                (a.rgb.b as f32 + (b.rgb.b as f32 - a.rgb.b as f32) * f + 0.5) as u8,
+            );
+        }
+    }
+    stops[n - 1].rgb
 }
 
 #[repr(C, align(64))]

@@ -7,15 +7,18 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use crate::contour::{trace_color_contours, ParallelContourWorkspace, Pt16};
+use crate::ccl::CclWorkspace;
+use crate::contour::{
+    trace_color_contours, trace_color_contours_spatial, ParallelContourWorkspace, Pt16,
+};
 use crate::curve::{fit_contour, CurveMode, CurveScratch, PathCmd};
 use crate::fused::{run_mega_fused_pipeline, FusedWorkspace};
 use crate::gradient::{GradientWorkspace, LayerFill, LinearGradient, RadialGradient};
 use crate::palette::{ColorStyle, PaletteEngine, Rgb, MAX_COLORS};
 use crate::pool::FastPool;
 use crate::simd::{
-    blur_3x3_rgba, blur_and_quantize_fused, despeckle_padded_labels, preprocess_frame,
-    quantize_rgba_to_padded_labels, sobel_ink_to_padded_labels, PixelFormat,
+    bilateral_3x3_rgba, blur_3x3_rgba, blur_and_quantize_fused, despeckle_padded_labels,
+    preprocess_frame, quantize_rgba_to_padded_labels, sobel_ink_to_padded_labels, PixelFormat,
 };
 use crate::svg::{assemble_svg, PathWriter, RenderMode};
 
@@ -184,8 +187,16 @@ pub struct TracerConfig {
     pub temporal_smooth: bool,
     /// Horizontal mirror (selfie mode).
     pub mirror: bool,
-    /// Fit per-layer SVG `<linearGradient>` / GPU linear gradients via parallel OLS (< 25µs!).
+    /// Fit per-layer SVG `<linearGradient>` / `<radialGradient>` via parallel OLS (< 25µs!).
     pub gradients: bool,
+    /// Rate-distortion CCL small-blob absorption threshold (0 = off; 100..2000 = compact mode).
+    /// Absorbs small low-contrast blobs (`area * perceptual_dRGB² < blob_prune * 1000`) into their
+    /// dominant boundary neighbor while preserving high-contrast fine text and crisp edges.
+    pub blob_prune: u32,
+    /// Snap SVG path coordinates to integer pixels (eliminates `.5` suffixes -> -25% SVG bytes).
+    pub integer_coords: bool,
+    /// Optional 3×3 edge-preserving bilateral pre-denoise L1 RGB range threshold (0 = off; 30..80).
+    pub bilateral: u8,
 }
 
 impl Default for TracerConfig {
@@ -206,6 +217,9 @@ impl Default for TracerConfig {
             temporal_smooth: true,
             mirror: true,
             gradients: false,
+            blob_prune: 0,
+            integer_coords: false,
+            bilateral: 0,
         }
     }
 }
@@ -234,6 +248,7 @@ pub struct TracerEngine {
     fused_ws: FusedWorkspace,
     contour_ws: ParallelContourWorkspace,
     grad_ws: GradientWorkspace,
+    ccl_ws: CclWorkspace,
 
     // Legacy fallback buffers (only allocated if InkSketch or blur_passes >= 2 is used!)
     rgba_a: Vec<u8>,
@@ -276,6 +291,7 @@ impl TracerEngine {
             fused_ws: FusedWorkspace::new(),
             contour_ws: ParallelContourWorkspace::new(),
             grad_ws: GradientWorkspace::new(),
+            ccl_ws: CclWorkspace::new(),
             rgba_a: Vec::new(),
             rgba_b: Vec::new(),
             rgba_tmp: Vec::new(),
@@ -395,7 +411,59 @@ impl TracerEngine {
         let palette_us = t_pal.elapsed().as_micros() as u32;
 
         let (preprocess_us, quantize_us, contour_us, dominant_color, use_labels_b) =
-            if use_mega_fused {
+            if use_mega_fused && cfg.bilateral > 0 {
+                // Edge-preserving 3×3 bilateral pre-denoise -> mega-fused LUT quantize + seeds!
+                self.ensure_legacy_buffers(target_w, target_h);
+                let t0 = Instant::now();
+                preprocess_frame(
+                    src,
+                    src_w,
+                    src_h,
+                    src_stride,
+                    fmt,
+                    &mut self.rgba_a,
+                    target_w,
+                    target_h,
+                    cfg.mirror,
+                    &self.pool,
+                );
+                bilateral_3x3_rgba(
+                    &self.rgba_a,
+                    &mut self.rgba_b,
+                    target_w,
+                    target_h,
+                    cfg.bilateral,
+                    &self.pool,
+                );
+                let prep_us = t0.elapsed().as_micros() as u32;
+                let t_fused = Instant::now();
+                let lut_opt = if use_fused_lut {
+                    Some(self.palette.lut.as_slice())
+                } else {
+                    None
+                };
+                let dom = run_mega_fused_pipeline(
+                    &self.rgba_b,
+                    target_w,
+                    target_h,
+                    target_w * 4,
+                    PixelFormat::Rgba,
+                    target_w,
+                    target_h,
+                    false,
+                    cfg.blur_passes >= 1,
+                    cfg.despeckle,
+                    &self.palette.colors,
+                    lut_opt,
+                    cfg.color_style.is_luma_ramp(),
+                    &mut self.labels_a,
+                    &mut self.fused_ws,
+                    &mut self.contour_ws,
+                    &self.pool,
+                );
+                let fused_us = t_fused.elapsed().as_micros() as u32;
+                (prep_us, fused_us, 0u32, dom, false)
+            } else if use_mega_fused {
                 let t_fused = Instant::now();
                 let lut_opt = if use_fused_lut {
                     Some(self.palette.lut.as_slice())
@@ -574,6 +642,74 @@ impl TracerEngine {
             dominant_color
         };
 
+        // Stage 4.75: Fast Run-Length CCL Importance Blob Absorption + Spatial Local Gradient Promotion!
+        // Absorbs tiny/low-contrast regions into their nearest-color neighbor with ZERO holes,
+        // and when gradients are enabled, merges adjacent smooth components into dedicated local
+        // `<linearGradient>` layers (so disconnected regions like house + sign each get their own!).
+        let dominant_color = if cfg.blob_prune > 0
+            && cfg.color_style != ColorStyle::InkSketch
+            && cfg.render_mode != RenderMode::Wireframe
+        {
+            let active_mut: &mut [u8] = if use_labels_b {
+                &mut self.labels_b
+            } else {
+                &mut self.labels_a
+            };
+            let num_c = self.grad_ws.fills.len();
+            let hard_min = cfg.min_area_px.max(1);
+            let max_absorb = (hard_min * 32).clamp(128, 512);
+            let imp_thresh = (cfg.blob_prune as u64) * 1000;
+            // Distortion-budgeted R-D cap scaled cleanly by `blob_prune`:
+            // bounds total cumulative luma-weighted SSE across the frame so dense text/foliage
+            // images automatically protect ~90% SSIM while smooth/high-res photos collapse 50x-100x
+            // noise islands cleanly!
+            let budget_per_px = (cfg.blob_prune as u64 / 4).clamp(40, 1200);
+            let max_total_sse = (target_w as u64) * (target_h as u64) * budget_per_px;
+            let absorbed = self.ccl_ws.absorb_small_components(
+                active_mut,
+                target_w,
+                target_h,
+                num_c,
+                &self.grad_ws.fills[..num_c],
+                hard_min,
+                max_absorb,
+                imp_thresh,
+                max_total_sse,
+            );
+            let promoted = if cfg.gradients && cfg.color_style == ColorStyle::Natural {
+                self.ccl_ws.promote_local_gradients(
+                    src,
+                    src_w,
+                    src_h,
+                    src_stride,
+                    fmt,
+                    cfg.mirror,
+                    active_mut,
+                    target_w,
+                    target_h,
+                    &mut self.grad_ws.fills,
+                    48,
+                    8.5,
+                )
+            } else {
+                0
+            };
+            if absorbed > 0 || promoted > 0 {
+                let final_c = self.grad_ws.fills.len();
+                self.contour_ws.scan_seeds_parallel(
+                    active_mut,
+                    target_w,
+                    target_h,
+                    final_c,
+                    &self.pool,
+                )
+            } else {
+                dominant_color
+            }
+        } else {
+            dominant_color
+        };
+
         let active_labels: &[u8] = if use_labels_b {
             &self.labels_b
         } else {
@@ -582,7 +718,7 @@ impl TracerEngine {
 
         // Apply 25% hysteresis to dominant background color during temporal video streaming
         // so two nearly-tied colors never flip-flop the background between consecutive frames!
-        let num_colors = self.palette.colors.len();
+        let num_colors = self.grad_ws.fills.len();
         let dominant_color = if cfg.color_style == ColorStyle::InkSketch {
             0
         } else if cfg.temporal_smooth && self.prev_dominant_color < num_colors {
@@ -657,6 +793,7 @@ impl TracerEngine {
         let simplify_eps = cfg.simplify_eps;
         let corner_deg = cfg.corner_deg;
         let curve_mode = cfg.curve_mode;
+        let integer_coords = cfg.integer_coords;
 
         let paths_base = self.color_paths.as_mut_ptr() as usize;
         let cmds_base = self.color_cmds.as_mut_ptr() as usize;
@@ -692,31 +829,45 @@ impl TracerEngine {
                 let mut local_contours = 0usize;
 
                 if emit_svg && !emit_cmds {
-                    let mut writer = PathWriter::new(path_buf);
-                    trace_color_contours(
-                        active_labels,
-                        target_w,
-                        target_h,
-                        c_idx as u8,
-                        min_area_px,
-                        ws_ref,
-                        raw_pts,
-                        |pts, _area_2x, touches_border| {
-                            local_nodes += fit_contour(
-                                pts,
-                                img_w_f,
-                                img_h_f,
-                                touches_border,
-                                smooth_passes,
-                                simplify_eps,
-                                corner_deg,
-                                curve_mode,
-                                scratch,
-                                |cmd| writer.write_cmd(cmd),
-                            );
-                            local_contours += 1;
-                        },
-                    );
+                    let mut writer = PathWriter::new_with_precision(path_buf, integer_coords);
+                    let mut cb = |pts: &[Pt16], _area_2x: i32, touches_border: bool| {
+                        local_nodes += fit_contour(
+                            pts,
+                            img_w_f,
+                            img_h_f,
+                            touches_border,
+                            smooth_passes,
+                            simplify_eps,
+                            corner_deg,
+                            curve_mode,
+                            scratch,
+                            |cmd| writer.write_cmd(cmd),
+                        );
+                        local_contours += 1;
+                    };
+                    if integer_coords {
+                        trace_color_contours_spatial(
+                            active_labels,
+                            target_w,
+                            target_h,
+                            c_idx as u8,
+                            min_area_px,
+                            ws_ref,
+                            raw_pts,
+                            &mut cb,
+                        );
+                    } else {
+                        trace_color_contours(
+                            active_labels,
+                            target_w,
+                            target_h,
+                            c_idx as u8,
+                            min_area_px,
+                            ws_ref,
+                            raw_pts,
+                            &mut cb,
+                        );
+                    }
                 } else if !emit_svg && emit_cmds {
                     trace_color_contours(
                         active_labels,
@@ -743,34 +894,53 @@ impl TracerEngine {
                         },
                     );
                 } else if emit_svg && emit_cmds {
-                    let mut writer = PathWriter::new(path_buf);
-                    trace_color_contours(
-                        active_labels,
-                        target_w,
-                        target_h,
-                        c_idx as u8,
-                        min_area_px,
-                        ws_ref,
-                        raw_pts,
-                        |pts, _area_2x, touches_border| {
-                            local_nodes += fit_contour(
-                                pts,
-                                img_w_f,
-                                img_h_f,
-                                touches_border,
-                                smooth_passes,
-                                simplify_eps,
-                                corner_deg,
-                                curve_mode,
-                                scratch,
-                                |cmd| {
-                                    writer.write_cmd(cmd);
-                                    push_bin_cmd(cmd_buf, cmd);
-                                },
-                            );
-                            local_contours += 1;
-                        },
-                    );
+                    let mut writer = PathWriter::new_with_precision(path_buf, integer_coords);
+                    let mut cb = |pts: &[Pt16], _area_2x: i32, touches_border: bool| {
+                        local_nodes += fit_contour(
+                            pts,
+                            img_w_f,
+                            img_h_f,
+                            touches_border,
+                            smooth_passes,
+                            simplify_eps,
+                            corner_deg,
+                            curve_mode,
+                            scratch,
+                            |cmd| {
+                                writer.write_cmd(cmd);
+                                let bcmd = if integer_coords {
+                                    round_cmd_int(cmd)
+                                } else {
+                                    cmd
+                                };
+                                push_bin_cmd(cmd_buf, bcmd);
+                            },
+                        );
+                        local_contours += 1;
+                    };
+                    if integer_coords {
+                        trace_color_contours_spatial(
+                            active_labels,
+                            target_w,
+                            target_h,
+                            c_idx as u8,
+                            min_area_px,
+                            ws_ref,
+                            raw_pts,
+                            &mut cb,
+                        );
+                    } else {
+                        trace_color_contours(
+                            active_labels,
+                            target_w,
+                            target_h,
+                            c_idx as u8,
+                            min_area_px,
+                            ws_ref,
+                            raw_pts,
+                            &mut cb,
+                        );
+                    }
                 }
 
                 total_nodes.fetch_add(local_nodes, Ordering::Relaxed);
@@ -866,5 +1036,25 @@ impl TracerEngine {
             svg_bytes: self.svg_buf.len(),
             raw_rgb_bytes: target_w * target_h * 3,
         }
+    }
+}
+
+#[inline(always)]
+fn round_cmd_int(cmd: PathCmd) -> PathCmd {
+    match cmd {
+        PathCmd::MoveTo(x, y) => PathCmd::MoveTo(x.round(), y.round()),
+        PathCmd::LineTo(x, y) => PathCmd::LineTo(x.round(), y.round()),
+        PathCmd::QuadTo(cx, cy, ex, ey) => {
+            PathCmd::QuadTo(cx.round(), cy.round(), ex.round(), ey.round())
+        }
+        PathCmd::CubicTo(c1x, c1y, c2x, c2y, ex, ey) => PathCmd::CubicTo(
+            c1x.round(),
+            c1y.round(),
+            c2x.round(),
+            c2y.round(),
+            ex.round(),
+            ey.round(),
+        ),
+        PathCmd::Close => PathCmd::Close,
     }
 }

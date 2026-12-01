@@ -1,5 +1,6 @@
 mod batch;
 mod camera;
+mod ccl;
 mod contour;
 mod curve;
 mod fused;
@@ -68,7 +69,7 @@ MODES:
   --devices                      List available macOS AVFoundation cameras
 
 STREAM, BATCH & VIDEO OPTIONS:
-  --preset <NAME>                sqip | logo | photo | fidelity | gradient | ink | plotter (auto-tunes trace settings)
+  --preset <NAME>                sqip | logo | photo | fidelity | gradient | compact | ink | plotter (auto-tunes trace settings)
   --manifest <FILE.json>         Write JSON manifest of batch results (paths, sizes, timings)
   --data-uri                     Include RFC-ready data:image/svg+xml URIs in --manifest (auto on sqip)
   --out-width <PX>               Vector-upscaled output video width for --stream/--video (e.g. 1280, 1920, 3840)
@@ -87,7 +88,12 @@ ENGINE & SERVER OPTIONS:
   --blur <0..3>                  NEON 3x3 binomial denoise passes (default: 1)
   --despeckle <0|1>              Isolated 1px speckle filter (default: 1)
   --smooth <0..3>                Clamped staircase smoothing passes (default: 1)
-  --gradients                    Enable true SVG <linearGradient> / GPU linear vector gradients (< 25µs!)
+  --prune <N>                    CCL rate-distortion blob absorption (0=off, 100..2500=compact)
+  --min-area <PX>                Hard minimum island area in px when --prune > 0 (default: 8)
+  --corner <DEG>                 Sharp corner detection angle in degrees (default: 115)
+  --bilateral <0..120>           3×3 edge-preserving bilateral pre-denoise range threshold (default: 0)
+  --compact-coords               Snap SVG path coordinates to integer pixels (-25% SVG size)
+  --gradients                    Enable true SVG <linearGradient>/<radialGradient> (< 25µs!)
   --no-gradients                 Disable vector gradients (solid fills)
   --style <NAME>                 natural | pop | cyber | blueprint | ink | duotone | thermal | gameboy
   --curve <NAME>                 quad | cubic | poly (default: quad)
@@ -530,8 +536,11 @@ fn run_eval(
         }
     }
 
+    let orig_file_bytes = std::fs::metadata(&input).map(|m| m.len()).unwrap_or(1).max(1);
+    let pct_orig = (stats.svg_bytes as f64 / orig_file_bytes as f64) * 100.0;
+
     println!(
-        "EVAL {} ({}×{} → {}×{}) | K={} eps={:.2} blur={} desp={} sm={} {:?} | SSIM={:.2}% | PSNR={:.2} dB | {} µs (pal={}µ fused={}µ curve={}µ) | {} paths | {:.1} KB SVG",
+        "EVAL {} ({}×{} → {}×{}) | K={} eps={:.2} pr={} ma={} ic={} {:?} | SSIM={:.2}% | PSNR={:.2} dB | {} µs | {} paths | {} nodes | {:.1} KB ({:.1}% of orig)",
         input.file_name().and_then(|s| s.to_str()).unwrap_or(""),
         w,
         h,
@@ -539,18 +548,17 @@ fn run_eval(
         stats.height,
         stats.num_colors,
         cfg.simplify_eps,
-        cfg.blur_passes,
-        cfg.despeckle as u8,
-        cfg.smooth_passes,
+        cfg.blob_prune,
+        cfg.min_area_px,
+        cfg.integer_coords as u8,
         cfg.curve_mode,
         ssim_pct,
         psnr,
         stats.total_us,
-        stats.palette_us,
-        stats.quantize_us,
-        stats.curve_svg_us,
         stats.num_contours,
-        stats.svg_bytes as f64 / 1024.0
+        stats.num_nodes,
+        stats.svg_bytes as f64 / 1024.0,
+        pct_orig
     );
 }
 
@@ -592,6 +600,11 @@ fn main() {
     let mut despeckle_explicit = false;
     let mut smooth_explicit = false;
     let mut gradients_explicit = false;
+    let mut prune_explicit = false;
+    let mut min_area_explicit = false;
+    let mut corner_explicit = false;
+    let mut compact_coords_explicit = false;
+    let mut bilateral_explicit = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -612,6 +625,34 @@ fn main() {
             "--no-gradients" => {
                 cfg.gradients = false;
                 gradients_explicit = true;
+            }
+            "--compact-coords" | "--int-coords" => {
+                cfg.integer_coords = true;
+                compact_coords_explicit = true;
+            }
+            "--no-compact-coords" => {
+                cfg.integer_coords = false;
+                compact_coords_explicit = true;
+            }
+            "--prune" if i + 1 < args.len() => {
+                i += 1;
+                cfg.blob_prune = args[i].parse().unwrap_or(0);
+                prune_explicit = true;
+            }
+            "--min-area" if i + 1 < args.len() => {
+                i += 1;
+                cfg.min_area_px = args[i].parse().unwrap_or(4);
+                min_area_explicit = true;
+            }
+            "--corner" if i + 1 < args.len() => {
+                i += 1;
+                cfg.corner_deg = args[i].parse().unwrap_or(115.0);
+                corner_explicit = true;
+            }
+            "--bilateral" if i + 1 < args.len() => {
+                i += 1;
+                cfg.bilateral = args[i].parse::<u8>().unwrap_or(0);
+                bilateral_explicit = true;
             }
             "--input" if i + 1 < args.len() => {
                 i += 1;
@@ -689,7 +730,7 @@ fn main() {
                         }
                     }
                     None => {
-                        eprintln!("Unknown preset '{}'. Valid: sqip, logo, photo, fidelity, gradient, ink, plotter", args[i]);
+                        eprintln!("Unknown preset '{}'. Valid: sqip, logo, photo, fidelity, gradient, compact, ink, plotter", args[i]);
                         std::process::exit(1);
                     }
                 }
@@ -791,6 +832,21 @@ fn main() {
         }
         if gradients_explicit {
             cfg.gradients = saved.gradients;
+        }
+        if prune_explicit {
+            cfg.blob_prune = saved.blob_prune;
+        }
+        if min_area_explicit {
+            cfg.min_area_px = saved.min_area_px;
+        }
+        if corner_explicit {
+            cfg.corner_deg = saved.corner_deg;
+        }
+        if compact_coords_explicit {
+            cfg.integer_coords = saved.integer_coords;
+        }
+        if bilateral_explicit {
+            cfg.bilateral = saved.bilateral;
         }
     }
 
