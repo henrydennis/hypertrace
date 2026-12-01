@@ -18,6 +18,9 @@ use crate::simd::PixelFormat;
 const NO_ROOT: u32 = u32::MAX;
 const MAX_CCL_WORKERS: usize = 16;
 const MAX_STAT_WORKERS: usize = 8;
+/// Fine projection bin count for Step 5.5/5.6 multi-stop gradient fitting: 9 narrow bins capture
+/// sharp color knees (e.g. 3-stop V-ramps & 5-stop sunset skies) before RDP-compacting to <= 5 stops!
+const PROJ_BINS: usize = 9;
 
 #[derive(Clone, Copy)]
 struct Run {
@@ -825,6 +828,21 @@ impl CclWorkspace {
                             LayerFill::Solid(Rgb::new(0, 0, 0))
                         };
                         let st = unsafe { wl.stats.get_unchecked_mut(bi as usize) };
+                        let x0_u16 = x0 as u16;
+                        let x1_u16 = x1.saturating_sub(1) as u16;
+                        let y_u16 = y as u16;
+                        if x0_u16 < st.min_x {
+                            st.min_x = x0_u16;
+                        }
+                        if x1_u16 > st.max_x {
+                            st.max_x = x1_u16;
+                        }
+                        if y_u16 < st.min_y {
+                            st.min_y = y_u16;
+                        }
+                        if y_u16 > st.max_y {
+                            st.max_y = y_u16;
+                        }
                         let mut x = x0;
                         while x < x1 {
                             let (sr, sg, sb) = unsafe {
@@ -1069,13 +1087,13 @@ impl CclWorkspace {
                 && cfit.lin_rmse <= 22.0
                 && cfit.explained_ratio >= 0.52;
 
-            // Local concentric radial glow OR ultra-smooth clipped studio backdrop vignette!
-            // Guard against swallowing unrelated bright/dark foreground walls by requiring EITHER
-            // true concentricity (`cdist <= 0.44 * max_r`) OR tight linear residual (`<= 6.5`)!
+            // Local concentric radial glow/sphere OR ultra-smooth clipped studio backdrop vignette!
+            // Concentric rings allow wide color spans (`solid_rmse <= 95.0`, e.g. bright white-to-
+            // maroon 3D spheres) and are strictly verified by Step 5.5 + 5.6 pixel RMSE rollback!
             let max_r = fu.rms_radius.max(fv.rms_radius).max(1.0);
             let cdist = ((fu.mx - fv.mx).powi(2) + (fu.my - fv.my).powi(2)).sqrt();
             let radial_ok = !lin_ok
-                && ((mj <= 14.5 && cdist <= 0.44 * max_r && cfit.solid_rmse <= 45.0)
+                && ((mj <= 16.0 && cdist <= 0.48 * max_r && cfit.solid_rmse <= 95.0)
                     || (mj <= 7.5 && cfit.lin_rmse <= 6.5 && cfit.solid_rmse <= 18.0));
 
             if lin_ok || coaxial_ok || radial_ok {
@@ -1147,23 +1165,59 @@ impl CclWorkspace {
             big_to_cand[bi] = root_to_cand[r];
         }
 
-        // 5.5 PARALLEL 5-STOP LINEAR + CENTERED RADIAL + POLE RADIAL PROJECTION (~200µs!)
+        // 5.5 PARALLEL 5-STOP LINEAR + CENTERED RADIAL + HIGHLIGHT RADIAL + POLE RADIAL (~220µs!)
         let mut final_fills: Vec<Option<LayerFill>> = candidates
             .iter()
             .map(|&(_, root)| Some(fits[root].fill))
             .collect();
 
         if any_proj {
-            // Prepare per-candidate axis, centered radial, and bright-pole radial params!
-            let mut lin_params = [(0.0f64, 0.0f64, 1.0f64, 0.0f64, 1.0f64); 48];
+            // Find the brightest interior constituent component per candidate (exact off-center
+            // highlight center `(hx, hy)` for 3D-lit spheres, glowing orbs, and spotlights!)
+            let mut hi_best_luma = [-1.0f64; 48];
+            let mut hi_center = [(0.0f64, 0.0f64); 48];
+            for bi in 0..n_big {
+                let ci = big_to_cand[bi];
+                if ci == u8::MAX || !cand_need_proj[ci as usize] {
+                    continue;
+                }
+                let st = &orig_stats[bi];
+                if st.n < 24.0 {
+                    continue;
+                }
+                let inv = 1.0 / st.n;
+                let luma = 0.299 * (st.sr * inv) + 0.587 * (st.sg * inv) + 0.114 * (st.sb * inv);
+                let ciu = ci as usize;
+                if luma > hi_best_luma[ciu] {
+                    hi_best_luma[ciu] = luma;
+                    hi_center[ciu] = (st.sx * inv, st.sy * inv);
+                }
+            }
+
+            // Prepare exact bbox-bounded linear, centered radial, highlight radial, and pole radial params!
+            // `lin_params`: `(cx_p, cy_p, ux, uy, half_span, t_min)`
+            let mut lin_params = [(0.0f64, 0.0f64, 1.0f64, 0.0f64, 1.0f64, 0.0f64); 48];
             let mut rad_max = [1.0f64; 48];
+            let mut hi_params = [(0.0f64, 0.0f64, 1.0f64); 48];
             let mut pole_params = [(0.0f64, 0.0f64, 1.0f64); 48];
             for (ci, &(_, root)) in candidates.iter().enumerate() {
                 let f = fits[root];
-                let hs = f.half_span.max(2.0);
-                lin_params[ci] = (f.mx, f.my, f.ux, f.uy, hs);
-                rad_max[ci] = (f.rms_radius * 1.85).max(6.0);
+                let st = &cstats[root];
+                lin_params[ci] = exact_lin_params(&f, st);
+                rad_max[ci] = exact_bbox_rmax(f.mx, f.my, st);
+                let (hx, hy) = if hi_best_luma[ci] >= 0.0 {
+                    hi_center[ci]
+                } else {
+                    (f.mx, f.my)
+                };
+                let bw = (st.max_x.saturating_sub(st.min_x) as f64).max(4.0);
+                let bh = (st.max_y.saturating_sub(st.min_y) as f64).max(4.0);
+                let shift = ((hx - f.mx).powi(2) + (hy - f.my).powi(2)).sqrt();
+                let r_hi = (0.5 * bw.max(bh) + shift).max(6.0);
+                hi_params[ci] = (hx, hy, r_hi);
+
                 // Orient pole toward the brighter end of the 2-stop fit (studio vignette hotspot!)
+                let hs = f.half_span.max(2.0);
                 let sgn = match f.fill {
                     LayerFill::Linear(g) => {
                         let l0 = g.stops[0].rgb.r as i32 + g.stops[0].rgb.g as i32 + g.stops[0].rgb.b as i32;
@@ -1177,11 +1231,13 @@ impl CclWorkspace {
                 pole_params[ci] = (px, py, (hs * 2.35).max(8.0));
             }
 
-            let mut worker_lin = vec![[LocalStopBin::default(); MAX_GRAD_STOPS]; stat_workers * n_cands];
-            let mut worker_rad = vec![[LocalStopBin::default(); MAX_GRAD_STOPS]; stat_workers * n_cands];
-            let mut worker_pole = vec![[LocalStopBin::default(); MAX_GRAD_STOPS]; stat_workers * n_cands];
+            let mut worker_lin = vec![[LocalStopBin::default(); PROJ_BINS]; stat_workers * n_cands];
+            let mut worker_rad = vec![[LocalStopBin::default(); PROJ_BINS]; stat_workers * n_cands];
+            let mut worker_hi = vec![[LocalStopBin::default(); PROJ_BINS]; stat_workers * n_cands];
+            let mut worker_pole = vec![[LocalStopBin::default(); PROJ_BINS]; stat_workers * n_cands];
             let wlin_ptr = worker_lin.as_mut_ptr() as usize;
             let wrad_ptr = worker_rad.as_mut_ptr() as usize;
+            let whi_ptr = worker_hi.as_mut_ptr() as usize;
             let wpole_ptr = worker_pole.as_mut_ptr() as usize;
             let b2c_ref = &big_to_cand;
             let need_ref = &cand_need_proj;
@@ -1192,19 +1248,25 @@ impl CclWorkspace {
                 let s_base = src_ptr as *const u8;
                 let wlin = unsafe {
                     std::slice::from_raw_parts_mut(
-                        (wlin_ptr as *mut [LocalStopBin; MAX_GRAD_STOPS]).add(tid * n_cands),
+                        (wlin_ptr as *mut [LocalStopBin; PROJ_BINS]).add(tid * n_cands),
                         n_cands,
                     )
                 };
                 let wrad = unsafe {
                     std::slice::from_raw_parts_mut(
-                        (wrad_ptr as *mut [LocalStopBin; MAX_GRAD_STOPS]).add(tid * n_cands),
+                        (wrad_ptr as *mut [LocalStopBin; PROJ_BINS]).add(tid * n_cands),
+                        n_cands,
+                    )
+                };
+                let whi = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        (whi_ptr as *mut [LocalStopBin; PROJ_BINS]).add(tid * n_cands),
                         n_cands,
                     )
                 };
                 let wpole = unsafe {
                     std::slice::from_raw_parts_mut(
-                        (wpole_ptr as *mut [LocalStopBin; MAX_GRAD_STOPS]).add(tid * n_cands),
+                        (wpole_ptr as *mut [LocalStopBin; PROJ_BINS]).add(tid * n_cands),
                         n_cands,
                     )
                 };
@@ -1224,15 +1286,22 @@ impl CclWorkspace {
                             continue;
                         }
                         let ciu = ci as usize;
-                        let (mx, my, ux, uy, half_span) = lin_params[ciu];
+                        let (_, _, ux, uy, half_span, t_min) = lin_params[ciu];
                         let inv_2h = 0.5 / half_span;
+                        let f_root = fits[candidates[ciu].1];
+                        let (mx, my) = (f_root.mx, f_root.my);
                         let inv_rmax = 1.0 / rad_max[ciu];
+                        let (hx, hy, hmax) = hi_params[ciu];
+                        let inv_hmax = 1.0 / hmax;
                         let (ppx, ppy, pmax) = pole_params[ciu];
                         let inv_pmax = 1.0 / pmax;
                         let dy = yf - my;
                         let dy2 = dy * dy;
+                        let hdy = yf - hy;
+                        let hdy2 = hdy * hdy;
                         let pdy = yf - ppy;
                         let pdy2 = pdy * pdy;
+                        let y_uy = yf * uy - t_min;
 
                         let run = unsafe { *runs_ref.get_unchecked(i) };
                         let x0 = run.x0 as usize;
@@ -1260,9 +1329,8 @@ impl CclWorkspace {
                             let rgb2 = rf * rf + gf * gf + bf * bf;
 
                             let xf = x as f64;
-                            let dx = xf - mx;
-                            let t_lin = ((dx * ux + dy * uy + half_span) * inv_2h).clamp(0.0, 0.9999);
-                            let lb = (t_lin * MAX_GRAD_STOPS as f64) as usize;
+                            let t_lin = ((xf * ux + y_uy) * inv_2h).clamp(0.0, 0.9999);
+                            let lb = (t_lin * PROJ_BINS as f64) as usize;
                             let b_lin = unsafe { wlin.get_unchecked_mut(ciu).get_unchecked_mut(lb) };
                             b_lin.n += wt;
                             b_lin.st += t_lin * wt;
@@ -1271,8 +1339,9 @@ impl CclWorkspace {
                             b_lin.sb += bf * wt;
                             b_lin.srgb2 += rgb2 * wt;
 
+                            let dx = xf - mx;
                             let t_rad = ((dx * dx + dy2).sqrt() * inv_rmax).clamp(0.0, 0.9999);
-                            let rb = (t_rad * MAX_GRAD_STOPS as f64) as usize;
+                            let rb = (t_rad * PROJ_BINS as f64) as usize;
                             let b_rad = unsafe { wrad.get_unchecked_mut(ciu).get_unchecked_mut(rb) };
                             b_rad.n += wt;
                             b_rad.st += t_rad * wt;
@@ -1281,9 +1350,20 @@ impl CclWorkspace {
                             b_rad.sb += bf * wt;
                             b_rad.srgb2 += rgb2 * wt;
 
+                            let hdx = xf - hx;
+                            let t_hi = ((hdx * hdx + hdy2).sqrt() * inv_hmax).clamp(0.0, 0.9999);
+                            let hb = (t_hi * PROJ_BINS as f64) as usize;
+                            let b_hi = unsafe { whi.get_unchecked_mut(ciu).get_unchecked_mut(hb) };
+                            b_hi.n += wt;
+                            b_hi.st += t_hi * wt;
+                            b_hi.sr += rf * wt;
+                            b_hi.sg += gf * wt;
+                            b_hi.sb += bf * wt;
+                            b_hi.srgb2 += rgb2 * wt;
+
                             let pdx = xf - ppx;
                             let t_pole = ((pdx * pdx + pdy2).sqrt() * inv_pmax).clamp(0.0, 0.9999);
-                            let pb = (t_pole * MAX_GRAD_STOPS as f64) as usize;
+                            let pb = (t_pole * PROJ_BINS as f64) as usize;
                             let b_pole = unsafe { wpole.get_unchecked_mut(ciu).get_unchecked_mut(pb) };
                             b_pole.n += wt;
                             b_pole.st += t_pole * wt;
@@ -1300,7 +1380,7 @@ impl CclWorkspace {
 
             // Combine bins across workers and select lowest verified RMSE model!
             let mut cand_model = vec![LayerFill::Solid(Rgb::new(0, 0, 0)); n_cands];
-            let mut cand_model_kind = vec![0u8; n_cands]; // 0=L2/S, 1=LM, 2=RM_center, 3=RM_pole
+            let mut cand_model_kind = vec![0u8; n_cands]; // 0=L2/S, 1=LM, 2=RM_center, 3=RM_pole, 4=RM_hi
             let mut cand_check_eject = vec![false; n_cands];
             let mut any_eject_check = false;
 
@@ -1308,24 +1388,31 @@ impl CclWorkspace {
                 if !cand_need_proj[ci] {
                     continue;
                 }
-                let mut lin_bins = [LocalStopBin::default(); MAX_GRAD_STOPS];
-                let mut rad_bins = [LocalStopBin::default(); MAX_GRAD_STOPS];
-                let mut pole_bins = [LocalStopBin::default(); MAX_GRAD_STOPS];
+                let mut lin_bins = [LocalStopBin::default(); PROJ_BINS];
+                let mut rad_bins = [LocalStopBin::default(); PROJ_BINS];
+                let mut hi_bins = [LocalStopBin::default(); PROJ_BINS];
+                let mut pole_bins = [LocalStopBin::default(); PROJ_BINS];
                 for tid in 0..stat_workers {
                     let wl = &worker_lin[tid * n_cands + ci];
                     let wr = &worker_rad[tid * n_cands + ci];
+                    let wh = &worker_hi[tid * n_cands + ci];
                     let wp = &worker_pole[tid * n_cands + ci];
-                    for b in 0..MAX_GRAD_STOPS {
+                    for b in 0..PROJ_BINS {
                         lin_bins[b].add_assign(&wl[b]);
                         rad_bins[b].add_assign(&wr[b]);
+                        hi_bins[b].add_assign(&wh[b]);
                         pole_bins[b].add_assign(&wp[b]);
                     }
                 }
                 let f = fits[root];
+                let (cx_p, cy_p, ux, uy, half_span, _) = lin_params[ci];
                 let (lin_ms_fill, lin_ms_rmse) =
-                    build_local_multistop_linear(&f, &lin_bins, lin_params[ci].4, wf, hf);
+                    build_local_multistop_linear_exact(cx_p, cy_p, ux, uy, half_span, f.fill, &lin_bins, wf, hf);
                 let (rad_ms_fill, rad_ms_rmse) =
                     build_local_multistop_radial(&f, &rad_bins, rad_max[ci] as f32);
+                let (hx, hy, hmax) = hi_params[ci];
+                let (hi_ms_fill, hi_ms_rmse) =
+                    build_local_multistop_radial_at(hx as f32, hy as f32, f.fill, &hi_bins, hmax as f32);
                 let (ppx, ppy, pmax) = pole_params[ci];
                 let (pole_ms_fill, pole_ms_rmse) =
                     build_local_multistop_radial_at(ppx as f32, ppy as f32, f.fill, &pole_bins, pmax as f32);
@@ -1343,6 +1430,11 @@ impl CclWorkspace {
                     best_rmse = rad_ms_rmse;
                     best_fill = rad_ms_fill;
                     best_kind = 2;
+                }
+                if hi_ms_rmse + 0.6 < best_rmse {
+                    best_rmse = hi_ms_rmse;
+                    best_fill = hi_ms_fill;
+                    best_kind = 4;
                 }
                 if pole_ms_rmse + 0.6 < best_rmse {
                     best_rmse = pole_ms_rmse;
@@ -1494,7 +1586,7 @@ impl CclWorkspace {
                     }
                 }
 
-                // Re-evaluate checked candidates (and refit rescued ones using exact unskewed axis!)
+                // Re-evaluate checked candidates (and refit rescued ones using exact unskewed axis & bbox!)
                 let mut need_refit = vec![false; n_cands];
                 let mut any_refit = false;
                 let mut rf_fits = vec![fits[0]; n_cands];
@@ -1518,9 +1610,15 @@ impl CclWorkspace {
                             let sf = fit_local_linear(&surv_acc[ci], wf, hf);
                             if sf.valid {
                                 rf_fits[ci] = sf;
+                                let sa = &surv_acc[ci];
+                                lin_params[ci] = exact_lin_params(&sf, sa);
+                                rad_max[ci] = exact_bbox_rmax(sf.mx, sf.my, sa);
+                                let (hx, hy, _) = hi_params[ci];
+                                let bw = (sa.max_x.saturating_sub(sa.min_x) as f64).max(4.0);
+                                let bh = (sa.max_y.saturating_sub(sa.min_y) as f64).max(4.0);
+                                let shift = ((hx - sf.mx).powi(2) + (hy - sf.my).powi(2)).sqrt();
+                                hi_params[ci] = (hx, hy, (0.5 * bw.max(bh) + shift).max(6.0));
                                 let hs = sf.half_span.max(2.0);
-                                lin_params[ci] = (sf.mx, sf.my, sf.ux, sf.uy, hs);
-                                rad_max[ci] = (sf.rms_radius * 1.85).max(6.0);
                                 let sgn = match sf.fill {
                                     LayerFill::Linear(g) => {
                                         let l0 = g.stops[0].rgb.r as i32
@@ -1550,12 +1648,13 @@ impl CclWorkspace {
                 }
 
                 if any_refit {
-                    // Quick parallel refit of ONLY the surviving clean components' 5-stop bins!
-                    let mut w_rf = vec![[LocalStopBin::default(); MAX_GRAD_STOPS]; stat_workers * n_cands];
+                    // Quick parallel refit of ONLY the surviving clean components' fine 9-bin projection!
+                    let mut w_rf = vec![[LocalStopBin::default(); PROJ_BINS]; stat_workers * n_cands];
                     let wrf_ptr = w_rf.as_mut_ptr() as usize;
                     let nr_ref = &need_refit;
                     let kind_ref = &cand_model_kind;
                     let b2c_ref3 = &big_to_cand;
+                    let rff_ref = &rf_fits;
 
                     pool.parallel_for(stat_workers, |tid, tc| {
                         let y0 = (tid * h) / tc;
@@ -1563,7 +1662,7 @@ impl CclWorkspace {
                         let s_base = src_ptr as *const u8;
                         let wrf = unsafe {
                             std::slice::from_raw_parts_mut(
-                                (wrf_ptr as *mut [LocalStopBin; MAX_GRAD_STOPS]).add(tid * n_cands),
+                                (wrf_ptr as *mut [LocalStopBin; PROJ_BINS]).add(tid * n_cands),
                                 n_cands,
                             )
                         };
@@ -1583,15 +1682,22 @@ impl CclWorkspace {
                                 }
                                 let ciu = ci as usize;
                                 let kind = unsafe { *kind_ref.get_unchecked(ciu) };
-                                let (mx, my, ux, uy, half_span) = lin_params[ciu];
+                                let (_, _, ux, uy, half_span, t_min) = lin_params[ciu];
                                 let inv_2h = 0.5 / half_span;
+                                let sf = rff_ref[ciu];
+                                let (mx, my) = (sf.mx, sf.my);
                                 let inv_rmax = 1.0 / rad_max[ciu];
+                                let (hx, hy, hmax) = hi_params[ciu];
+                                let inv_hmax = 1.0 / hmax;
                                 let (ppx, ppy, pmax) = pole_params[ciu];
                                 let inv_pmax = 1.0 / pmax;
                                 let dy = yf - my;
                                 let dy2 = dy * dy;
+                                let hdy = yf - hy;
+                                let hdy2 = hdy * hdy;
                                 let pdy = yf - ppy;
                                 let pdy2 = pdy * pdy;
+                                let y_uy = yf * uy - t_min;
 
                                 let run = unsafe { *runs_ref.get_unchecked(i) };
                                 let x0 = run.x0 as usize;
@@ -1620,12 +1726,13 @@ impl CclWorkspace {
                                             let pdx = xf - ppx;
                                             ((pdx * pdx + pdy2).sqrt() * inv_pmax).clamp(0.0, 0.9999)
                                         }
-                                        _ => {
-                                            let dx = xf - mx;
-                                            ((dx * ux + dy * uy + half_span) * inv_2h).clamp(0.0, 0.9999)
+                                        4 => {
+                                            let hdx = xf - hx;
+                                            ((hdx * hdx + hdy2).sqrt() * inv_hmax).clamp(0.0, 0.9999)
                                         }
+                                        _ => ((xf * ux + y_uy) * inv_2h).clamp(0.0, 0.9999),
                                     };
-                                    let bi_idx = (t * MAX_GRAD_STOPS as f64) as usize;
+                                    let bi_idx = (t * PROJ_BINS as f64) as usize;
                                     let slot = unsafe { wrf.get_unchecked_mut(ciu).get_unchecked_mut(bi_idx) };
                                     slot.n += wt;
                                     slot.st += t * wt;
@@ -1643,10 +1750,10 @@ impl CclWorkspace {
                         if !need_refit[ci] {
                             continue;
                         }
-                        let mut bins = [LocalStopBin::default(); MAX_GRAD_STOPS];
+                        let mut bins = [LocalStopBin::default(); PROJ_BINS];
                         for tid in 0..stat_workers {
                             let wb = &w_rf[tid * n_cands + ci];
-                            for b in 0..MAX_GRAD_STOPS {
+                            for b in 0..PROJ_BINS {
                                 bins[b].add_assign(&wb[b]);
                             }
                         }
@@ -1663,7 +1770,22 @@ impl CclWorkspace {
                                     pmax as f32,
                                 )
                             }
-                            _ => build_local_multistop_linear(&f, &bins, lin_params[ci].4, wf, hf),
+                            4 => {
+                                let (hx, hy, hmax) = hi_params[ci];
+                                build_local_multistop_radial_at(
+                                    hx as f32,
+                                    hy as f32,
+                                    f.fill,
+                                    &bins,
+                                    hmax as f32,
+                                )
+                            }
+                            _ => {
+                                let (cx_p, cy_p, ux, uy, half_span, _) = lin_params[ci];
+                                build_local_multistop_linear_exact(
+                                    cx_p, cy_p, ux, uy, half_span, f.fill, &bins, wf, hf,
+                                )
+                            }
                         };
                         let clean_cur = (surv_cur_sse[ci] / (3.0 * surv_n[ci].max(1.0))).sqrt();
                         let allow_delta = if surv_n[ci] >= 80_000.0 && rf_rmse <= 5.8 {
@@ -1814,7 +1936,7 @@ unsafe fn sample_src(
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct LocalGradAccum {
     n: f64,
     sx: f64,
@@ -1833,11 +1955,47 @@ struct LocalGradAccum {
     syg: f64,
     syb: f64,
     cur_sse: f64,
+    min_x: u16,
+    max_x: u16,
+    min_y: u16,
+    max_y: u16,
+}
+
+impl Default for LocalGradAccum {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            n: 0.0,
+            sx: 0.0,
+            sy: 0.0,
+            sxx: 0.0,
+            sxy: 0.0,
+            syy: 0.0,
+            sr: 0.0,
+            sg: 0.0,
+            sb: 0.0,
+            srgb2: 0.0,
+            sxr: 0.0,
+            sxg: 0.0,
+            sxb: 0.0,
+            syr: 0.0,
+            syg: 0.0,
+            syb: 0.0,
+            cur_sse: 0.0,
+            min_x: u16::MAX,
+            max_x: 0,
+            min_y: u16::MAX,
+            max_y: 0,
+        }
+    }
 }
 
 impl LocalGradAccum {
     #[inline]
     fn add_assign(&mut self, o: &Self) {
+        if o.n <= 0.0 {
+            return;
+        }
         self.n += o.n;
         self.sx += o.sx;
         self.sy += o.sy;
@@ -1855,6 +2013,18 @@ impl LocalGradAccum {
         self.syg += o.syg;
         self.syb += o.syb;
         self.cur_sse += o.cur_sse;
+        if o.min_x < self.min_x {
+            self.min_x = o.min_x;
+        }
+        if o.max_x > self.max_x {
+            self.max_x = o.max_x;
+        }
+        if o.min_y < self.min_y {
+            self.min_y = o.min_y;
+        }
+        if o.max_y > self.max_y {
+            self.max_y = o.max_y;
+        }
     }
 
     #[inline]
@@ -2086,10 +2256,11 @@ fn fit_local_linear(st: &LocalGradAccum, wf: f64, hf: f64) -> LocalFitInfo {
     }
 }
 
-/// Builds a verified 2–5 stop array + piecewise-linear RMSE from projected `LocalStopBin`s.
-/// Uses exact bin `mean_t` + half-bin edge extrapolation so stop endpoints NEVER stretch or wash out!
-fn build_verified_stops(bins: &[LocalStopBin; MAX_GRAD_STOPS]) -> Option<([GradStop; MAX_GRAD_STOPS], u8, f64)> {
-    let mut pts: [(f64, f64, f64, f64, f64, f64); MAX_GRAD_STOPS] = [(0.0, 0.0, 0.0, 0.0, 0.0, 0.0); MAX_GRAD_STOPS];
+/// Builds a verified 2–5 stop array + piecewise-linear RMSE from `PROJ_BINS` (9) fine projected bins!
+/// Fine 9-bin projection preserves sharp color knees (e.g. 3-stop V-ramps and 5-stop curved skies)
+/// without bin-averaging blur, then greedily reduces to the optimal `<= MAX_GRAD_STOPS` (2..5) stops!
+fn build_verified_stops(bins: &[LocalStopBin; PROJ_BINS]) -> Option<([GradStop; MAX_GRAD_STOPS], u8, f64)> {
+    let mut pts: [(f64, f64, f64, f64, f64, f64); PROJ_BINS] = [(0.0, 0.0, 0.0, 0.0, 0.0, 0.0); PROJ_BINS];
     let mut cnt = 0usize;
     let mut tot_n = 0.0f64;
     for b in bins {
@@ -2127,93 +2298,185 @@ fn build_verified_stops(bins: &[LocalStopBin; MAX_GRAD_STOPS]) -> Option<([GradS
         let ramp_var = ((dr * dr + dg * dg + db * db) / 12.0) * bn;
         res_sse += (bvar - ramp_var).max(0.0);
     }
-    let rmse = (res_sse / (3.0 * tot_n)).sqrt();
 
-    // Place stops at exact bin `mean_t`! Only extrapolate to 0%/100% when the edge bin actually
-    // reaches near 0/1 (`mt <= 0.18` / `mt >= 0.82`); if an inner/outer range is occluded (e.g.,
-    // a radial backdrop behind a centered icon or portrait!), keep the exact `mean_t` offset so
-    // the visible halo is NEVER shifted or darkened!
-    let mut stops = [GradStop::default(); MAX_GRAD_STOPS];
-    let mut ns = 0usize;
+    // Place fine stops at exact bin `mean_t`! Extrapolate to 0%/100% only when edge bin reaches
+    // near 0/1 (`mt <= 0.14` / `mt >= 0.86`); keep exact `mean_t` when inner/outer regions are occluded!
+    let mut raw = [(0.0f64, 0.0f64, 0.0f64, 0.0f64); PROJ_BINS]; // (pct, r, g, b)
+    let mut rn = 0usize;
     for i in 0..cnt {
         let (mt, mut r, mut g, mut b, _, _) = pts[i];
         let pct = if i == 0 {
-            if mt <= 0.18 {
-                let dt = (pts[1].0 - mt).max(0.05);
-                let ext = (mt / dt).min(0.6);
+            if mt <= 0.14 {
+                let dt = (pts[1].0 - mt).max(0.03);
+                let ext = (mt / dt).min(0.65);
                 r -= (pts[1].1 - r) * ext;
                 g -= (pts[1].2 - g) * ext;
                 b -= (pts[1].3 - b) * ext;
-                0u8
+                0.0
             } else {
-                (mt * 100.0).round().clamp(1.0, 95.0) as u8
+                (mt * 100.0).clamp(1.0, 95.0)
             }
         } else if i + 1 == cnt {
-            if mt >= 0.82 {
-                let dt = (mt - pts[i - 1].0).max(0.05);
-                let ext = ((1.0 - mt) / dt).min(0.6);
+            if mt >= 0.86 {
+                let dt = (mt - pts[i - 1].0).max(0.03);
+                let ext = ((1.0 - mt) / dt).min(0.65);
                 r += (r - pts[i - 1].1) * ext;
                 g += (g - pts[i - 1].2) * ext;
                 b += (b - pts[i - 1].3) * ext;
-                100u8
+                100.0
             } else {
-                (mt * 100.0).round().clamp(5.0, 99.0) as u8
+                (mt * 100.0).clamp(5.0, 99.0)
             }
         } else {
-            (mt * 100.0).round().clamp(2.0, 98.0) as u8
+            (mt * 100.0).clamp(1.0, 99.0)
         };
-        let rgb = Rgb::new(
-            r.round().clamp(0.0, 255.0) as u8,
-            g.round().clamp(0.0, 255.0) as u8,
-            b.round().clamp(0.0, 255.0) as u8,
-        );
-        // Prune redundant middle stop if it lies nearly collinearly between neighbors (< 4 RGB err)
-        if ns > 0 && pct == stops[ns - 1].offset_pct {
-            stops[ns - 1].rgb = rgb;
+        r = r.clamp(0.0, 255.0);
+        g = g.clamp(0.0, 255.0);
+        b = b.clamp(0.0, 255.0);
+        if rn > 0 && (pct - raw[rn - 1].0).abs() < 1.0 {
+            raw[rn - 1] = (pct, r, g, b);
         } else {
-            stops[ns] = GradStop { offset_pct: pct, rgb };
-            ns += 1;
+            raw[rn] = (pct, r, g, b);
+            rn += 1;
         }
     }
 
-    // Compact away nearly-collinear interior stops so SVG <defs> stays super lean!
+    // Greedy Visvalingam-Whyatt stop reduction: repeatedly drop the interior stop with the
+    // smallest RGB deviation from the linear segment connecting its neighbors, until `rn <= MAX_GRAD_STOPS`
+    // AND no redundant interior stop has L1 deviation < 9.0!
+    while rn > 2 {
+        let mut best_k = 0usize;
+        let mut best_err = f64::MAX;
+        for k in 1..(rn - 1) {
+            let (p0, r0, g0, b0) = raw[k - 1];
+            let (pk, rk, gk, bk) = raw[k];
+            let (p1, r1, g1, b1) = raw[k + 1];
+            let f = ((pk - p0) / (p1 - p0).max(1e-3)).clamp(0.0, 1.0);
+            let er = (rk - (r0 + (r1 - r0) * f)).abs();
+            let eg = (gk - (g0 + (g1 - g0) * f)).abs();
+            let eb = (bk - (b0 + (b1 - b0) * f)).abs();
+            let err = er + eg + eb;
+            if err < best_err {
+                best_err = err;
+                best_k = k;
+            }
+        }
+        if rn > MAX_GRAD_STOPS || best_err < 9.0 {
+            for j in best_k..(rn - 1) {
+                raw[j] = raw[j + 1];
+            }
+            rn -= 1;
+        } else {
+            break;
+        }
+    }
+
     let mut compact = [GradStop::default(); MAX_GRAD_STOPS];
-    compact[0] = stops[0];
-    let mut cn = 1usize;
-    for i in 1..(ns - 1) {
-        let prev = compact[cn - 1];
-        let cur = stops[i];
-        let next = stops[i + 1];
-        let span = (next.offset_pct as f32 - prev.offset_pct as f32).max(1.0);
-        let f = (cur.offset_pct as f32 - prev.offset_pct as f32) / span;
-        let er = (cur.rgb.r as f32 - (prev.rgb.r as f32 + (next.rgb.r as f32 - prev.rgb.r as f32) * f)).abs();
-        let eg = (cur.rgb.g as f32 - (prev.rgb.g as f32 + (next.rgb.g as f32 - prev.rgb.g as f32) * f)).abs();
-        let eb = (cur.rgb.b as f32 - (prev.rgb.b as f32 + (next.rgb.b as f32 - prev.rgb.b as f32) * f)).abs();
-        if er + eg + eb >= 9.0 {
-            compact[cn] = cur;
+    let mut cn = 0usize;
+    for i in 0..rn {
+        let (pct_f, r, g, b) = raw[i];
+        let pct = pct_f.round().clamp(0.0, 100.0) as u8;
+        let rgb = Rgb::new(r.round() as u8, g.round() as u8, b.round() as u8);
+        if cn > 0 && pct == compact[cn - 1].offset_pct {
+            compact[cn - 1].rgb = rgb;
+        } else {
+            compact[cn] = GradStop { offset_pct: pct, rgb };
             cn += 1;
         }
     }
-    compact[cn] = stops[ns - 1];
-    cn += 1;
+    if cn < 2 {
+        return None;
+    }
+
+    // Add exact stop-reduction deviation across the original 9 fine bins so `rmse` is 100% honest!
+    for i in 0..cnt {
+        let (mt, mr, mg, mb, bn, _) = pts[i];
+        let tp = mt * 100.0;
+        let (pr, pg, pb) = if tp <= compact[0].offset_pct as f64 {
+            let c = compact[0].rgb;
+            (c.r as f64, c.g as f64, c.b as f64)
+        } else if tp >= compact[cn - 1].offset_pct as f64 {
+            let c = compact[cn - 1].rgb;
+            (c.r as f64, c.g as f64, c.b as f64)
+        } else {
+            let mut s = 0usize;
+            while s + 2 < cn && tp > compact[s + 1].offset_pct as f64 {
+                s += 1;
+            }
+            let a = compact[s];
+            let b = compact[s + 1];
+            let f = ((tp - a.offset_pct as f64)
+                / (b.offset_pct as f64 - a.offset_pct as f64).max(1.0))
+            .clamp(0.0, 1.0);
+            (
+                a.rgb.r as f64 + (b.rgb.r as f64 - a.rgb.r as f64) * f,
+                a.rgb.g as f64 + (b.rgb.g as f64 - a.rgb.g as f64) * f,
+                a.rgb.b as f64 + (b.rgb.b as f64 - a.rgb.b as f64) * f,
+            )
+        };
+        let dr = mr - pr;
+        let dg = mg - pg;
+        let db = mb - pb;
+        res_sse += (dr * dr + dg * dg + db * db) * bn;
+    }
+    let rmse = (res_sse / (3.0 * tot_n)).sqrt();
 
     Some((compact, cn as u8, rmse))
 }
 
-fn build_local_multistop_linear(
-    f: &LocalFitInfo,
-    bins: &[LocalStopBin; MAX_GRAD_STOPS],
+/// Computes exact `[t_min, t_max]` projection endpoints along `(f.ux, f.uy)` covering all 4
+/// bounding-box corners of `st` so full-frame diagonal gradients NEVER clip corners!
+#[inline]
+fn exact_lin_params(f: &LocalFitInfo, st: &LocalGradAccum) -> (f64, f64, f64, f64, f64, f64) {
+    if st.min_x <= st.max_x && st.min_y <= st.max_y {
+        let (x0, x1) = (st.min_x as f64, st.max_x as f64);
+        let (y0, y1) = (st.min_y as f64, st.max_y as f64);
+        let t_min = (x0 * f.ux).min(x1 * f.ux) + (y0 * f.uy).min(y1 * f.uy);
+        let t_max = (x0 * f.ux).max(x1 * f.ux) + (y0 * f.uy).max(y1 * f.uy);
+        let half_span = (0.5 * (t_max - t_min)).max(2.0);
+        let mid_t = 0.5 * (t_min + t_max);
+        let cen_t = f.mx * f.ux + f.my * f.uy;
+        let cx_p = f.mx + (mid_t - cen_t) * f.ux;
+        let cy_p = f.my + (mid_t - cen_t) * f.uy;
+        (cx_p, cy_p, f.ux, f.uy, half_span, t_min)
+    } else {
+        let hs = f.half_span.max(2.0);
+        let cen_t = f.mx * f.ux + f.my * f.uy;
+        (f.mx, f.my, f.ux, f.uy, hs, cen_t - hs)
+    }
+}
+
+/// Computes exact max Euclidean distance from `(cx, cy)` to the farthest bounding-box corner of `st`.
+#[inline]
+fn exact_bbox_rmax(cx: f64, cy: f64, st: &LocalGradAccum) -> f64 {
+    if st.min_x <= st.max_x && st.min_y <= st.max_y {
+        let dx = (cx - st.min_x as f64).abs().max((st.max_x as f64 - cx).abs());
+        let dy = (cy - st.min_y as f64).abs().max((st.max_y as f64 - cy).abs());
+        (dx * dx + dy * dy).sqrt().max(6.0)
+    } else {
+        8.0
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_local_multistop_linear_exact(
+    cx_p: f64,
+    cy_p: f64,
+    ux: f64,
+    uy: f64,
     half_span: f64,
+    fallback: LayerFill,
+    bins: &[LocalStopBin; PROJ_BINS],
     wf: f64,
     hf: f64,
 ) -> (LayerFill, f64) {
     let Some((stops, num_stops, rmse)) = build_verified_stops(bins) else {
-        return (f.fill, 999.0);
+        return (fallback, 999.0);
     };
-    let x1 = (f.mx - f.ux * half_span).clamp(-wf * 0.25, wf * 1.25) as f32;
-    let y1 = (f.my - f.uy * half_span).clamp(-hf * 0.25, hf * 1.25) as f32;
-    let x2 = (f.mx + f.ux * half_span).clamp(-wf * 0.25, wf * 1.25) as f32;
-    let y2 = (f.my + f.uy * half_span).clamp(-hf * 0.25, hf * 1.25) as f32;
+    let x1 = (cx_p - ux * half_span).clamp(-wf * 0.5, wf * 1.5) as f32;
+    let y1 = (cy_p - uy * half_span).clamp(-hf * 0.5, hf * 1.5) as f32;
+    let x2 = (cx_p + ux * half_span).clamp(-wf * 0.5, wf * 1.5) as f32;
+    let y2 = (cy_p + uy * half_span).clamp(-hf * 0.5, hf * 1.5) as f32;
     (
         LayerFill::Linear(LinearGradient {
             x1,
@@ -2229,7 +2492,7 @@ fn build_local_multistop_linear(
 
 fn build_local_multistop_radial(
     f: &LocalFitInfo,
-    bins: &[LocalStopBin; MAX_GRAD_STOPS],
+    bins: &[LocalStopBin; PROJ_BINS],
     r_max: f32,
 ) -> (LayerFill, f64) {
     build_local_multistop_radial_at(f.mx as f32, f.my as f32, f.fill, bins, r_max)
@@ -2239,7 +2502,7 @@ fn build_local_multistop_radial_at(
     cx: f32,
     cy: f32,
     fallback: LayerFill,
-    bins: &[LocalStopBin; MAX_GRAD_STOPS],
+    bins: &[LocalStopBin; PROJ_BINS],
     r_max: f32,
 ) -> (LayerFill, f64) {
     let Some((stops, num_stops, rmse)) = build_verified_stops(bins) else {
@@ -2488,5 +2751,83 @@ mod tests {
             "Expected RadialGradient for concentric vignette, got {:?}",
             fills[vig_c as usize]
         );
+    }
+
+    #[test]
+    fn test_promote_local_offcenter_3d_sphere_preserves_highlight_center() {
+        let pool = FastPool::new(4);
+        let (w, h) = (160usize, 160usize);
+        let stride = w + 2;
+        let mut src = vec![0u8; w * h * 4];
+        let mut labels = vec![SENTINEL; (w + 2) * (h + 2)];
+        // Off-center 3D-lit sphere: geometric center (80, 80), radius 68, highlight at (66, 60)!
+        let (hx, hy) = (66.0f32, 60.0f32);
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y * w + x) * 4;
+                src[off + 3] = 255;
+                let gx = x as f32 - 80.0;
+                let gy = y as f32 - 80.0;
+                if gx * gx + gy * gy <= 68.0 * 68.0 {
+                    let dx = x as f32 - hx;
+                    let dy = y as f32 - hy;
+                    let t = ((dx * dx + dy * dy).sqrt() / 92.0).clamp(0.0, 1.0);
+                    let r = (255.0 - 175.0 * t).round() as u8;
+                    let g = (250.0 * (1.0 - t).powf(1.6)).round().clamp(0.0, 255.0) as u8;
+                    let b = (250.0 * (1.0 - t).powf(1.8)).round().clamp(0.0, 255.0) as u8;
+                    src[off] = r;
+                    src[off + 1] = g;
+                    src[off + 2] = b;
+                    let ring = (t * 6.0).min(5.99) as u8;
+                    labels[(y + 1) * stride + (x + 1)] = 1 + ring; // labels 1..6
+                } else {
+                    src[off] = 20;
+                    src[off + 1] = 30;
+                    src[off + 2] = 60;
+                    labels[(y + 1) * stride + (x + 1)] = 0; // solid dark bg
+                }
+            }
+        }
+        let mut fills = vec![
+            LayerFill::Solid(Rgb::new(20, 30, 60)),
+            LayerFill::Solid(Rgb::new(240, 212, 208)),
+            LayerFill::Solid(Rgb::new(212, 148, 140)),
+            LayerFill::Solid(Rgb::new(182, 94, 86)),
+            LayerFill::Solid(Rgb::new(152, 52, 46)),
+            LayerFill::Solid(Rgb::new(124, 24, 20)),
+            LayerFill::Solid(Rgb::new(96, 8, 6)),
+        ];
+        let mut ws = CclWorkspace::new();
+        let promoted = ws.promote_local_gradients(
+            &src,
+            w,
+            h,
+            w * 4,
+            PixelFormat::Rgba,
+            false,
+            &mut labels,
+            w,
+            h,
+            &mut fills,
+            24,
+            8.5,
+            &pool,
+        );
+        assert!(promoted >= 1, "Expected off-center 3D sphere promoted, got {}", promoted);
+        let l_hi = labels[(60 + 1) * stride + (66 + 1)];
+        let l_mid = labels[(104 + 1) * stride + (100 + 1)];
+        let l_bg = labels[(4 + 1) * stride + (4 + 1)];
+        assert_eq!(l_hi, l_mid, "Concentric rings of off-center 3D sphere should merge into 1 radialGradient");
+        assert_ne!(l_hi, l_bg, "Background must NOT merge into the 3D sphere");
+        match fills[l_hi as usize] {
+            LayerFill::Radial(g) => {
+                assert!(
+                    (g.cx - hx).abs() <= 6.0 && (g.cy - hy).abs() <= 6.0,
+                    "Expected radial highlight center near ({}, {}), got ({:.1}, {:.1})",
+                    hx, hy, g.cx, g.cy
+                );
+            }
+            other => panic!("Expected RadialGradient for off-center 3D sphere, got {:?}", other),
+        }
     }
 }

@@ -72,6 +72,22 @@ Reproduce on your machine in one command: `./target/release/hypertrace --batch e
 | [`07_architecture_museum.jpg`](examples/07_architecture_museum.jpg) | Modern Architecture | **`3,371 paths`** · **`154.0 KB`** (`22.9%` PNG · **7.1× fewer**) | **89.25%** / 27.1 dB | **8.4 ms** |
 | [`08_landscape_alpine.jpg`](examples/08_landscape_alpine.jpg) | Alpine Landscape | **`21,137 paths`** · **`562.1 KB`** (`49.6%` PNG · 5.6× smaller) | **84.45%** *(87.5% fidelity)* | **14.4 ms** |
 
+### Ground-Truth SVG → PNG → HyperTrace SVG Round-Trip Suite ([`scripts/roundtrip_bench.py`](scripts/roundtrip_bench.py))
+
+![HyperTrace 6-Tier SVG Round-Trip Showcase (Left: Ground-Truth SVG | Right: Round-Trip Vector)](docs/roundtrip_showcase.jpg)
+*6-tier complexity round-trip test (**Left**: Ground-Truth SVG rasterized at `1280×720` · **Right**: Traced back to SVG with `--preset compact` and re-rasterized via the same renderer).*
+
+Reproduce with: `python3 scripts/roundtrip_bench.py --grid docs/roundtrip_showcase.jpg`
+
+| Complexity Tier | Ground Truth (`shapes · grads · KB`) | PNG KB | HyperTrace Output (`paths · grads · KB`) | Obj Ratio | % PNG | SSIM / PSNR | Trace Time |
+|---|---|---:|---|---:|---:|---:|---:|
+| **L1 — Flat Geometric** | `7s · 0L+0R · 0.5 KB` | `39.4 KB` | **`8p · 0L+0R · 1.4 KB`** | **`1.1×`** | **3.5%** | **99.02%** / 32.9 dB | **2.6 ms** |
+| **L2 — Pure Gradients** | `3s · 2L+1R · 0.9 KB` | `758.8 KB` | **`7p · 2L+1R · 3.4 KB`** | **`2.3×`** | **0.4%** | **98.59%** / 36.2 dB | **3.1 ms** |
+| **L3 — UI Icon + Bevel** | `10s · 2L+2R · 1.7 KB` | `756.5 KB` | **`40p · 4L+3R · 11.2 KB`** | **`4.0×`** | **1.5%** | **96.90%** / 35.2 dB | **4.5 ms** |
+| **L4 — Sunset Poster** | `18s · 5L+1R · 2.7 KB` | `284.7 KB` | **`61p · 17L+2R · 10.6 KB`** | **`3.4×`** | **3.7%** | **96.76%** / 33.2 dB | **3.3 ms** |
+| **L5 — Dashboard UI** | `45s · 2L+0R · 3.7 KB` | `345.8 KB` | **`120p · 3L+0R · 10.6 KB`** | **`2.7×`** | **3.1%** | **95.81%** / 28.8 dB | **5.2 ms** |
+| **L6 — Complex Mandala** | `141s · 3L+2R · 12.1 KB` | `980.0 KB` | **`371p · 20L+3R · 39.7 KB`** | **`2.6×`** | **4.1%** | **94.50%** / 29.9 dB | **6.3 ms** |
+
 ---
 
 ## Architecture
