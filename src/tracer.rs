@@ -675,6 +675,7 @@ impl TracerEngine {
                 max_absorb,
                 imp_thresh,
                 max_total_sse,
+                &self.pool,
             );
             let promoted = if cfg.gradients && cfg.color_style == ColorStyle::Natural {
                 self.ccl_ws.promote_local_gradients(
@@ -690,6 +691,7 @@ impl TracerEngine {
                     &mut self.grad_ws.fills,
                     48,
                     8.5,
+                    &self.pool,
                 )
             } else {
                 0
