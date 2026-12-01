@@ -365,57 +365,65 @@
       <div class="sec-title">Vector Engine Tuning</div>
 
       <div class="chip-grid">
-        <button class="chip" onclick="applyDetail(640, 10, 1.2, 8, 1, 0, false)">Fast 360p</button>
-        <button class="chip active" onclick="applyDetail(960, 14, 1.0, 8, 1, 0, false)">Crisp HD</button>
-        <button class="chip" onclick="applyDetail(960, 24, 0.5, 1, 0, 1, true)">Gradient HD</button>
-        <button class="chip" onclick="applyDetail(960, 64, 0.35, 1, 0, 1, true)">90%+ Fidelity</button>
+        <button class="chip" data-preset="fast" onclick="applyDetail('fast', 640, 10, 1.2, 8, 1, 0, false, 0, false)">Fast 360p</button>
+        <button class="chip active" data-preset="crisp" onclick="applyDetail('crisp', 960, 14, 1.0, 8, 1, 0, false, 0, false)">Crisp HD</button>
+        <button class="chip" data-preset="gradient" onclick="applyDetail('gradient', 960, 24, 0.5, 1, 0, 1, true, 0, false)">Gradient HD</button>
+        <button class="chip" data-preset="compact" onclick="applyDetail('compact', 1920, 48, 0.75, 3, 0, 0, true, 600, true)" title="Lowest objects & <20% original size at 90%+ SSIM (--preset compact)">Compact 90%+</button>
+        <button class="chip" data-preset="ultramin" onclick="applyDetail('ultramin', 1920, 32, 1.4, 5, 1, 0, true, 1800, true)" title="Ultra-low object count & <10% size at ~90% SSIM">Ultra-Min 90%</button>
+        <button class="chip" data-preset="fidelity" onclick="applyDetail('fidelity', 1920, 64, 0.35, 1, 0, 1, true, 0, false)">90%+ Fidelity</button>
       </div>
 
       <div class="control">
         <div class="control-head"><span>Trace Width</span><span id="vWidth">960 px</span></div>
-        <input type="range" id="rWidth" min="160" max="1920" step="32" value="960" oninput="pushCfg()">
+        <input type="range" id="rWidth" min="160" max="2560" step="32" value="960" oninput="pushCfg(true)">
       </div>
 
       <div class="control">
         <div class="control-head"><span>Color Layers</span><span id="vColors">14</span></div>
-        <input type="range" id="rColors" min="2" max="96" step="1" value="14" oninput="pushCfg()">
+        <input type="range" id="rColors" min="2" max="96" step="1" value="14" oninput="pushCfg(true)">
       </div>
 
       <div class="control">
         <div class="control-head"><span>Simplify Tolerance (RDP)</span><span id="vEps">0.9 px</span></div>
-        <input type="range" id="rEps" min="0.1" max="4.5" step="0.1" value="0.9" oninput="pushCfg()">
+        <input type="range" id="rEps" min="0.1" max="4.5" step="0.05" value="0.9" oninput="pushCfg(true)">
+      </div>
+
+      <div class="control">
+        <div class="control-head"><span>CCL R-D Object Prune</span><span id="vPrune">Off</span></div>
+        <input type="range" id="rPrune" min="0" max="2500" step="25" value="0" oninput="pushCfg(true)">
       </div>
 
       <div class="control">
         <div class="control-head"><span>Curve Smoothing</span><span id="vSmooth">1 pass</span></div>
-        <input type="range" id="rSmooth" min="0" max="3" step="1" value="1" oninput="pushCfg()">
+        <input type="range" id="rSmooth" min="0" max="3" step="1" value="1" oninput="pushCfg(true)">
       </div>
 
       <div class="control">
         <div class="control-head"><span>NEON Denoise Blur</span><span id="vBlur">1 pass</span></div>
-        <input type="range" id="rBlur" min="0" max="3" step="1" value="1" oninput="pushCfg()">
+        <input type="range" id="rBlur" min="0" max="3" step="1" value="1" oninput="pushCfg(true)">
       </div>
 
       <div class="control">
         <div class="control-head"><span>Min Speckle Area</span><span id="vArea">4 px²</span></div>
-        <input type="range" id="rArea" min="1" max="64" step="1" value="4" oninput="pushCfg()">
+        <input type="range" id="rArea" min="1" max="64" step="1" value="4" oninput="pushCfg(true)">
       </div>
 
       <div class="control">
         <div class="control-head"><span>Sharp Corner Angle</span><span id="vCorner">115°</span></div>
-        <input type="range" id="rCorner" min="60" max="165" step="5" value="115" oninput="pushCfg()">
+        <input type="range" id="rCorner" min="60" max="165" step="5" value="115" oninput="pushCfg(true)">
       </div>
 
       <div class="control" id="edgeCtrl" style="display:none">
         <div class="control-head"><span>Sobel Ink Threshold</span><span id="vEdge">78</span></div>
-        <input type="range" id="rEdge" min="25" max="190" step="5" value="78" oninput="pushCfg()">
+        <input type="range" id="rEdge" min="25" max="190" step="5" value="78" oninput="pushCfg(true)">
       </div>
 
       <div class="toggles">
-        <label class="toggle"><input type="checkbox" id="cGradients" onchange="pushCfg()"> Gradients</label>
-        <label class="toggle"><input type="checkbox" id="cDespeckle" checked onchange="pushCfg()"> Despeckle</label>
-        <label class="toggle"><input type="checkbox" id="cTemporal" checked onchange="pushCfg()"> Anti-Flicker</label>
-        <label class="toggle"><input type="checkbox" id="cMirror" checked onchange="pushCfg()"> Mirror</label>
+        <label class="toggle"><input type="checkbox" id="cGradients" onchange="pushCfg(true)"> Gradients</label>
+        <label class="toggle" title="Integer SVG coordinates + snake-ordered contours + t/s shorthands (-25% SVG size)"><input type="checkbox" id="cCompact" onchange="pushCfg(true)"> Compact SVG</label>
+        <label class="toggle"><input type="checkbox" id="cDespeckle" checked onchange="pushCfg(true)"> Despeckle</label>
+        <label class="toggle"><input type="checkbox" id="cTemporal" checked onchange="pushCfg(true)"> Anti-Flicker</label>
+        <label class="toggle"><input type="checkbox" id="cMirror" checked onchange="pushCfg(true)"> Mirror</label>
       </div>
     </div>
   </aside>
@@ -609,12 +617,13 @@ function setCurve(v) {
   pushCfg();
 }
 
-function applyDetail(w, colors, eps, area, blur, curveMode, useGradients) {
+function applyDetail(presetName, w, colors, eps, area, blur, curveMode, useGradients, prune, compactCoords) {
   document.getElementById('rWidth').value = w;
   document.getElementById('rColors').value = colors;
   document.getElementById('rEps').value = eps;
   document.getElementById('rArea').value = area;
   document.getElementById('rBlur').value = blur;
+  document.getElementById('rPrune').value = prune || 0;
   if (typeof curveMode === 'number') {
     state.curve = curveMode;
     document.querySelectorAll('[data-curve]').forEach(el => el.classList.toggle('active', +el.dataset.curve === curveMode));
@@ -622,13 +631,21 @@ function applyDetail(w, colors, eps, area, blur, curveMode, useGradients) {
   if (typeof useGradients === 'boolean') {
     document.getElementById('cGradients').checked = useGradients;
   }
-  pushCfg();
+  if (typeof compactCoords === 'boolean') {
+    document.getElementById('cCompact').checked = compactCoords;
+  }
+  document.querySelectorAll('[data-preset]').forEach(el => el.classList.toggle('active', el.dataset.preset === presetName));
+  pushCfg(false);
 }
 
-function pushCfg() {
+function pushCfg(clearPreset) {
+  if (clearPreset) {
+    document.querySelectorAll('[data-preset]').forEach(el => el.classList.remove('active'));
+  }
   const width = document.getElementById('rWidth').value;
   const colors = document.getElementById('rColors').value;
   const eps = document.getElementById('rEps').value;
+  const prune = document.getElementById('rPrune').value;
   const smooth = document.getElementById('rSmooth').value;
   const blur = document.getElementById('rBlur').value;
   const area = document.getElementById('rArea').value;
@@ -638,17 +655,19 @@ function pushCfg() {
   const temporal = document.getElementById('cTemporal').checked ? 1 : 0;
   const mirror = document.getElementById('cMirror').checked ? 1 : 0;
   const gradients = document.getElementById('cGradients').checked ? 1 : 0;
+  const compact = document.getElementById('cCompact').checked ? 1 : 0;
 
   document.getElementById('vWidth').textContent = width + ' px';
   document.getElementById('vColors').textContent = colors;
-  document.getElementById('vEps').textContent = (+eps).toFixed(1) + ' px';
+  document.getElementById('vEps').textContent = (+eps).toFixed(2) + ' px';
+  document.getElementById('vPrune').textContent = +prune > 0 ? prune : 'Off';
   document.getElementById('vSmooth').textContent = smooth + ' pass' + (smooth == 1 ? '' : 'es');
   document.getElementById('vBlur').textContent = blur + ' pass' + (blur == 1 ? '' : 'es');
   document.getElementById('vArea').textContent = area + ' px²';
   document.getElementById('vCorner').textContent = corner + '°';
   document.getElementById('vEdge').textContent = edge;
 
-  wsSend(`cfg:width=${width}&colors=${colors}&eps=${eps}&smooth=${smooth}&blur=${blur}&min_area=${area}&corner=${corner}&edge=${edge}&despeckle=${despeckle}&temporal=${temporal}&mirror=${mirror}&gradients=${gradients}&style=${state.style}&render=${state.render}&curve=${state.curve}`);
+  wsSend(`cfg:width=${width}&colors=${colors}&eps=${eps}&prune=${prune}&smooth=${smooth}&blur=${blur}&min_area=${area}&corner=${corner}&edge=${edge}&despeckle=${despeckle}&temporal=${temporal}&mirror=${mirror}&gradients=${gradients}&compact_coords=${compact}&style=${state.style}&render=${state.render}&curve=${state.curve}`);
 }
 
 function togglePause() {
@@ -1103,9 +1122,11 @@ fetch('/api/info').then(r => r.json()).then(info => {
   }
   if (info.cfg) {
     const c = info.cfg;
-    document.getElementById('rWidth').value = Math.min(1920, c.width);
+    const initW = c.width > 0 ? Math.min(2560, c.width) : 1920;
+    document.getElementById('rWidth').value = initW;
     document.getElementById('rColors').value = c.colors;
     document.getElementById('rEps').value = c.eps;
+    document.getElementById('rPrune').value = c.prune || 0;
     document.getElementById('rSmooth').value = c.smooth;
     document.getElementById('rBlur').value = c.blur;
     document.getElementById('rArea').value = c.min_area;
@@ -1114,17 +1135,24 @@ fetch('/api/info').then(r => r.json()).then(info => {
     document.getElementById('cTemporal').checked = c.temporal;
     document.getElementById('cMirror').checked = c.mirror;
     document.getElementById('cGradients').checked = !!c.gradients;
+    document.getElementById('cCompact').checked = !!c.compact_coords;
     state.style = c.style; state.render = c.render; state.curve = c.curve;
     document.querySelectorAll('[data-style]').forEach(el => el.classList.toggle('active', +el.dataset.style === c.style));
     document.querySelectorAll('[data-render]').forEach(el => el.classList.toggle('active', +el.dataset.render === c.render));
     document.querySelectorAll('[data-curve]').forEach(el => el.classList.toggle('active', +el.dataset.curve === c.curve));
-    document.getElementById('vWidth').textContent = Math.min(1920, c.width) + ' px';
+    document.getElementById('vWidth').textContent = initW + ' px';
     document.getElementById('vColors').textContent = c.colors;
-    document.getElementById('vEps').textContent = (+c.eps).toFixed(1) + ' px';
+    document.getElementById('vEps').textContent = (+c.eps).toFixed(2) + ' px';
+    document.getElementById('vPrune').textContent = (c.prune || 0) > 0 ? c.prune : 'Off';
     document.getElementById('vSmooth').textContent = c.smooth + ' pass' + (c.smooth == 1 ? '' : 'es');
     document.getElementById('vBlur').textContent = c.blur + ' pass' + (c.blur == 1 ? '' : 'es');
     document.getElementById('vArea').textContent = c.min_area + ' px²';
     document.getElementById('vCorner').textContent = c.corner + '°';
+    if ((c.prune || 0) >= 1500) {
+      document.querySelectorAll('[data-preset]').forEach(el => el.classList.toggle('active', el.dataset.preset === 'ultramin'));
+    } else if ((c.prune || 0) > 0) {
+      document.querySelectorAll('[data-preset]').forEach(el => el.classList.toggle('active', el.dataset.preset === 'compact'));
+    }
   }
 }).catch(() => {});
 

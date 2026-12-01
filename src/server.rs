@@ -585,7 +585,7 @@ fn producer_loop(shared: Arc<ServerShared>) {
                         sw * 4,
                         PixelFormat::Rgba,
                         &img_cfg,
-                        need_svg,
+                        true,
                         need_cmds,
                     ))
                 } else {
@@ -598,7 +598,8 @@ fn producer_loop(shared: Arc<ServerShared>) {
         last_cfg_ver = cfg_ver;
 
         if let Some(st) = traced_stats {
-            let svg_opt = if need_svg {
+            let emit_svg_now = need_svg || mode == SourceMode::StaticImage;
+            let svg_opt = if emit_svg_now {
                 Some(engine.svg_buf.as_slice())
             } else {
                 None
@@ -715,7 +716,7 @@ fn handle_connection(mut stream: TcpStream, shared: Arc<ServerShared>) -> std::i
             .map(|d| format!("\"{}\"", d.replace('"', "\\\"")))
             .collect();
         let body = format!(
-            "{{\"threads\":{},\"arch\":\"{}\",\"mode\":{},\"subscribers\":{},\"has_audio\":{},\"camera_status\":\"{}\",\"devices\":[{}],\"cfg\":{{\"width\":{},\"colors\":{},\"eps\":{:.2},\"smooth\":{},\"blur\":{},\"min_area\":{},\"corner\":{:.0},\"style\":{},\"render\":{},\"curve\":{},\"despeckle\":{},\"temporal\":{},\"mirror\":{},\"gradients\":{}}}}}",
+            "{{\"threads\":{},\"arch\":\"{}\",\"mode\":{},\"subscribers\":{},\"has_audio\":{},\"camera_status\":\"{}\",\"devices\":[{}],\"cfg\":{{\"width\":{},\"colors\":{},\"eps\":{:.2},\"prune\":{},\"smooth\":{},\"blur\":{},\"min_area\":{},\"corner\":{:.0},\"style\":{},\"render\":{},\"curve\":{},\"despeckle\":{},\"temporal\":{},\"mirror\":{},\"gradients\":{},\"compact_coords\":{}}}}}",
             shared.num_threads,
             std::env::consts::ARCH,
             mode,
@@ -726,6 +727,7 @@ fn handle_connection(mut stream: TcpStream, shared: Arc<ServerShared>) -> std::i
             cfg.target_width,
             cfg.num_colors,
             cfg.simplify_eps,
+            cfg.blob_prune,
             cfg.smooth_passes,
             cfg.blur_passes,
             cfg.min_area_px,
@@ -736,7 +738,8 @@ fn handle_connection(mut stream: TcpStream, shared: Arc<ServerShared>) -> std::i
             cfg.despeckle,
             cfg.temporal_smooth,
             cfg.mirror,
-            cfg.gradients
+            cfg.gradients,
+            cfg.integer_coords
         );
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1306,6 +1309,17 @@ fn apply_cfg_params(params: &str, shared: &Arc<ServerShared>) {
                 "temporal" => cfg.temporal_smooth = v == "1" || v == "true",
                 "mirror" => cfg.mirror = v == "1" || v == "true",
                 "gradients" => cfg.gradients = v == "1" || v == "true",
+                "compact_coords" => cfg.integer_coords = v == "1" || v == "true",
+                "prune" => {
+                    if let Ok(x) = v.parse::<u32>() {
+                        cfg.blob_prune = x.min(5000);
+                    }
+                }
+                "bilateral" => {
+                    if let Ok(x) = v.parse::<u8>() {
+                        cfg.bilateral = x.min(160);
+                    }
+                }
                 _ => {}
             }
         }
