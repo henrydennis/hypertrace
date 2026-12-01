@@ -54,6 +54,24 @@ Reproduce speed on your machine with `RUSTFLAGS="-C target-cpu=native" cargo run
 | **960×540 HD Beach** *(557 KB PNG, fine text)* | `63,811 paths` · `1,914 KB` (`343%`) · `93.37%` | **`16,011 paths` · `388.6 KB` (`69.7%` PNG / `22%` SVGZ)** *(strict 90%)* | **4.0× fewer objects** · **4.9× smaller** · **90.35% SSIM** |
 | **960×540 HD Beach** *(default `--preset compact`)* | `63,811 paths` · `1,914 KB` (`343%`) · `93.37%` | **`9,669 paths` · `238.7 KB` (`42.8%` PNG / `14.7%` SVGZ)** | **6.6× fewer objects** · **8.0× smaller** · **87.30% SSIM** |
 
+### Built-In 8-Category Example Suite ([`examples/`](examples/))
+
+![HyperTrace 8-Category Split-Screen Showcase (Left: Original | Right: Compact Vector)](docs/examples_showcase.jpg)
+*Split-screen comparison across all 8 bundled `1280×720` images in [`examples/`](examples/) (**Left**: Original · **Right**: Pure HyperTrace `--preset compact` SVG).*
+
+Reproduce on your machine in one command: `./target/release/hypertrace --batch examples/ out_svgs/ --preset compact`
+
+| Example Image (`1280×720`) | Category | `--preset compact` (`paths` · `SVG KB` · `% of PNG`) | SSIM / PSNR | Trace Time |
+|---|---|---|---:|---:|
+| [`01_logo_emblem.jpg`](examples/01_logo_emblem.jpg) | Geometric Logo | **`88 paths`** · **`11.1 KB`** (`7.7%` PNG · **83.8× fewer** vs fidelity) | **98.63%** / 31.7 dB | **5.1 ms** |
+| [`02_glass_ui_icon.jpg`](examples/02_glass_ui_icon.jpg) | Glossy 3D UI Icon | **`159 paths`** · **`41.7 KB`** (`16.5%` PNG · **23.1× fewer**) | **94.78%** / 32.6 dB | **8.7 ms** |
+| [`03_poster_canyon.jpg`](examples/03_poster_canyon.jpg) | Poster Illustration | **`937 paths`** · **`67.1 KB`** (`9.2%` PNG · **24.7× fewer**) | **92.32%** / 28.7 dB | **12.7 ms** |
+| [`04_anime_viaduct.jpg`](examples/04_anime_viaduct.jpg) | Cel Anime Scene | **`41,064 paths`** · **`669.5 KB`** (`55.3%` PNG · 3.8× smaller) | **81.54%** *(89.7% fidelity)* | **27.6 ms** |
+| [`05_product_camera.jpg`](examples/05_product_camera.jpg) | Studio Product Photo | **`1,587 paths`** · **`92.2 KB`** (`21.3%` PNG · **19.9× fewer**) | **91.52%** / 28.7 dB | **14.8 ms** |
+| [`06_portrait_studio.jpg`](examples/06_portrait_studio.jpg) | Editorial Portrait | **`958 paths`** · **`134.8 KB`** (`19.3%` PNG · **22.9× fewer**) | **89.18%** / 30.8 dB | **16.3 ms** |
+| [`07_architecture_museum.jpg`](examples/07_architecture_museum.jpg) | Modern Architecture | **`3,348 paths`** · **`145.9 KB`** (`21.7%` PNG · **7.1× fewer**) | **89.00%** / 28.1 dB | **15.7 ms** |
+| [`08_landscape_alpine.jpg`](examples/08_landscape_alpine.jpg) | Alpine Landscape | **`24,107 paths`** · **`581.8 KB`** (`51.3%` PNG · 5.4× smaller) | **83.98%** *(87.5% fidelity)* | **32.4 ms** |
+
 ---
 
 ## Architecture
